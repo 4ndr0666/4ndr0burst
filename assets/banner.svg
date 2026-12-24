@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="4NDR0BURST — Zero-dependency terminal TUI for serverless Modal GPUs">
+  <defs>
+    <!-- 3lectric6lass v1.2 brushed metal & plate gradients (dual-stroke, zero blur filters) -->
+    <linearGradient id="bgPlate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111A20"/>
+      <stop offset="48%" stop-color="#0D1419"/>
+      <stop offset="100%" stop-color="#080D11"/>
+    </linearGradient>
+    <linearGradient id="outerFrame" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#52616A"/>
+      <stop offset="45%" stop-color="#26343B"/>
+      <stop offset="100%" stop-color="#172229"/>
+    </linearGradient>
+    <linearGradient id="recessFill" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#080D11"/>
+      <stop offset="100%" stop-color="#0D1419"/>
+    </linearGradient>
+    <linearGradient id="cyanFilament" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00666B" stop-opacity="0.15"/>
+      <stop offset="18%" stop-color="#15FFFF" stop-opacity="0.95"/>
+      <stop offset="55%" stop-color="#8FFFFF" stop-opacity="1"/>
+      <stop offset="85%" stop-color="#15FFFF" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#00666B" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rivetGrad" x1="25%" y1="25%" x2="80%" y2="80%">
+      <stop offset="0%" stop-color="#8D9AA0"/>
+      <stop offset="50%" stop-color="#26343B"/>
+      <stop offset="100%" stop-color="#080D11"/>
+    </linearGradient>
+    <pattern id="brushedGrain" width="120" height="8" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="1" x2="120" y2="1" stroke="#D6E0E3" stroke-opacity="0.025" stroke-width="1"/>
+      <line x1="0" y1="4" x2="120" y2="4" stroke="#000000" stroke-opacity="0.10" stroke-width="1"/>
+      <line x1="0" y1="6" x2="120" y2="6" stroke="#9AA7AC" stroke-opacity="0.02" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Outer deep void -->
+  <rect width="1200" height="320" fill="#080D11"/>
+
+  <!-- Main chamfered titanium chassis (14px diagonal chamfers) -->
+  <polygon points="22,8 1178,8 1192,22 1192,298 1178,312 22,312 8,298 8,22" fill="url(#outerFrame)"/>
+  <polygon points="24,10 1176,10 1190,24 1190,296 1176,310 24,310 10,296 10,24" fill="url(#bgPlate)"/>
+  <polygon points="24,10 1176,10 1190,24 1190,296 1176,310 24,310 10,296 10,24" fill="url(#brushedGrain)"/>
+
+  <!-- Top-left inner bevel glint (1px machined edge) -->
+  <polyline points="10,296 10,24 24,10 1176,10" fill="none" stroke="#D6E0E3" stroke-opacity="0.11" stroke-width="1"/>
+  <polyline points="1190,24 1190,296 1176,310 24,310" fill="none" stroke="#000000" stroke-opacity="0.65" stroke-width="1"/>
+
+  <!-- Sparse perimeter conduit traces (strictly outside reading zones per Gate 2) -->
+  <polyline points="38,26 260,26 274,18 420,18" fill="none" stroke="#26343B" stroke-width="1"/>
+  <polyline points="780,302 926,302 940,294 1162,294" fill="none" stroke="#26343B" stroke-width="1"/>
+
+  <!-- Four 6px machined corner rivets -->
+  <circle cx="28" cy="28" r="3" fill="url(#rivetGrad)" stroke="#080D11" stroke-width="0.8"/>
+  <circle cx="1172" cy="28" r="3" fill="url(#rivetGrad)" stroke="#080D11" stroke-width="0.8"/>
+  <circle cx="28" cy="292" r="3" fill="url(#rivetGrad)" stroke="#080D11" stroke-width="0.8"/>
+  <circle cx="1172" cy="292" r="3" fill="url(#rivetGrad)" stroke="#080D11" stroke-width="0.8"/>
+
+  <!-- Recessed Glyph Well (left, 10px chamfer) -->
+  <polygon points="62,56 218,56 228,66 228,254 218,264 62,264 52,254 52,66" fill="#26343B"/>
+  <polygon points="63,57 217,57 227,67 227,253 217,263 63,263 53,253 53,67" fill="url(#recessFill)"/>
+  <!-- Recessed active cyan filament on left edge of glyph well (dual-stroke, no blur) -->
+  <line x1="55" y1="74" x2="55" y2="246" stroke="#00666B" stroke-width="4" stroke-opacity="0.7"/>
+  <line x1="55" y1="76" x2="55" y2="244" stroke="#15FFFF" stroke-width="1.5"/>
+
+  <!-- Canonical 3lectric6lass v1.2 Psi Brand Glyph (Appendix A.3 exact geometry scaled 1.15x) -->
+  <g transform="translate(66, 86) scale(1.15)">
+    <!-- Outer segmented ring (r=52, dash 21.78 21.78, stroke 2) -->
+    <circle cx="64" cy="64" r="52" fill="none" stroke="#00666B" stroke-width="4" stroke-dasharray="21.78 21.78" stroke-linecap="round" opacity="0.5"/>
+    <circle cx="64" cy="64" r="52" fill="none" stroke="#15FFFF" stroke-width="2" stroke-dasharray="21.78 21.78" stroke-linecap="round"/>
+    <!-- Inner segmented ring (r=44, dash 10 10, stroke 1.5, opacity .7) -->
+    <circle cx="64" cy="64" r="44" fill="none" stroke="#15FFFF" stroke-width="1.5" stroke-dasharray="10 10" stroke-linecap="round" opacity="0.7"/>
+    <!-- Hexagonal frame (exact vertices) -->
+    <path d="M64 30 L91.3 47 L91.3 81 L64 98 L36.7 81 L36.7 47 Z" fill="none" stroke="#9AA7AC" stroke-width="1.6" stroke-linejoin="round"/>
+    <!-- Centered Psi core -->
+    <text x="64" y="77" text-anchor="middle" fill="#15FFFF" font-family="'Cinzel Decorative', Georgia, serif" font-size="38" font-weight="700">Ψ</text>
+  </g>
+
+  <!-- Right Main Content Plate -->
+  <!-- Eyebrow: // 4NDR0MEDA RESEARCH -->
+  <text x="272" y="88" fill="#8D9AA0" font-family="'Orbitron', 'JetBrains Mono', monospace" font-size="13" font-weight="600" letter-spacing="3.5">// 4NDR0MEDA RESEARCH  ·  DOCTRINE: 4NDR0NEERING</text>
+
+  <!-- Brand Wordmark (Cinzel Decorative strictly reserved for 4ndr0-prefixed wordmark) -->
+  <text x="270" y="152" fill="#D6E0E3" font-family="'Cinzel Decorative', Georgia, serif" font-size="56" font-weight="700" letter-spacing="4">4NDR0BURST</text>
+
+  <!-- Recessed Cyan Conductor Groove under Wordmark -->
+  <rect x="272" y="168" width="660" height="4" fill="#202B31"/>
+  <rect x="272" y="169" width="520" height="2" fill="url(#cyanFilament)"/>
+
+  <!-- Operational Subtitle (JetBrains Mono) -->
+  <text x="272" y="204" fill="#C7D1D5" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="17" font-weight="500">Zero-dependency tabbed terminal TUI for serverless Modal GPUs.</text>
+  <text x="272" y="226" fill="#8D9AA0" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14">Burst on demand · Offload aggressively · Scale to $0 in 20 seconds.</text>
+
+  <!-- Recessed Telemetry Chips (cold inactive grooves + semantic status cues) -->
+  <!-- Chip 1: L4 $0.80/HR -->
+  <polygon points="278,244 416,244 422,250 422,272 416,278 278,278 272,272 272,250" fill="#26343B"/>
+  <polygon points="279,245 415,245 421,251 421,271 415,277 279,277 273,271 273,251" fill="#111A20"/>
+  <rect x="275" y="253" width="2" height="16" fill="#78B99A"/>
+  <text x="288" y="266" fill="#78B99A" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="600">L4 $0.80/HR</text>
+
+  <!-- Chip 2: SCALE0 20S -->
+  <polygon points="438,244 566,244 572,250 572,272 566,278 438,278 432,272 432,250" fill="#26343B"/>
+  <polygon points="439,245 565,245 571,251 571,271 565,277 439,277 433,271 433,251" fill="#111A20"/>
+  <rect x="435" y="253" width="2" height="16" fill="#15FFFF"/>
+  <text x="448" y="266" fill="#D6E0E3" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12" font-weight="600">SCALE0 20S</text>
+
+  <!-- Chip 3: QWEN4 / FIRERED / KANDINSKY -->
+  <polygon points="588,244 854,244 860,250 860,272 854,278 588,278 582,272 582,250" fill="#26343B"/>
+  <polygon points="589,245 853,245 859,251 859,271 853,277 589,277 583,271 583,251" fill="#111A20"/>
+  <text x="596" y="266" fill="#C7D1D5" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12">QWEN4 · FIRERED · KANDINSKY</text>
+
+  <!-- Chip 4: 3LECTRIC6LASS v1.2 -->
+  <polygon points="876,244 1064,244 1070,250 1070,272 1064,278 876,278 870,272 870,250" fill="#26343B"/>
+  <polygon points="877,245 1063,245 1069,251 1069,271 1063,277 877,277 871,271 871,251" fill="#111A20"/>
+  <text x="886" y="266" fill="#8D9AA0" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="12">3LECTRIC6LASS v1.2</text>
+
+  <!-- Right-side compact status rail -->
+  <rect x="1104" y="62" width="44" height="200" fill="#080D11" stroke="#26343B" stroke-width="1"/>
+  <text x="1126" y="92" text-anchor="middle" fill="#15FFFF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700">01</text>
+  <line x1="1112" y1="102" x2="1140" y2="102" stroke="#15FFFF" stroke-width="1.5"/>
+  <text x="1126" y="138" text-anchor="middle" fill="#56636A" font-family="'JetBrains Mono', monospace" font-size="11">02</text>
+  <line x1="1112" y1="148" x2="1140" y2="148" stroke="#26343B" stroke-width="1"/>
+  <text x="1126" y="184" text-anchor="middle" fill="#56636A" font-family="'JetBrains Mono', monospace" font-size="11">03</text>
+  <line x1="1112" y1="194" x2="1140" y2="194" stroke="#26343B" stroke-width="1"/>
+  <text x="1126" y="230" text-anchor="middle" fill="#56636A" font-family="'JetBrains Mono', monospace" font-size="11">04</text>
+</svg>

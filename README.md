@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="4NDR0BURST — 3lectric6lass v1.2 Banner" width="100%">
+</p>
+
 # Ψ 4NDR0BURST
 
 > **4NDR0MEDA Research** · Doctrine: `4ndr0neering` · UI Spec: `3lectric6lass v1.2`
