@@ -2,7 +2,7 @@
 
 Single source of truth for terminal rendering aligned with 3lectric6lass_Spec_v1.2:
 - One continuous dark metal plate (#0D1419 root, #111A20 panel, #080D11 recess).
-- #15FFFF cyan emitter strictly for active/selected/focused grooves (<5% coverage).
+- #15FFFF cyan emitter strictly for active/selected/focused grooves and live model output.
 - Inactive controls stay cold charcoal (#202B31 / #26343B) with legible neutral text.
 - Non-color cues (┃ active filament, ▸ focus cursor, [OK]/[WARN]/[ERR]) paired with color.
 """
@@ -57,6 +57,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "header.glyph": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "header.wordmark": f"bg:{t['metal950']} {t['metal100']} bold",
         "header.meta": f"bg:{t['metal950']} {t['textSecondary']}",
+        "header.stage": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "header.ok": f"bg:{t['metal950']} {t['success']} bold",
         "header.warn": f"bg:{t['metal950']} {t['warning']} bold",
         "header.err": f"bg:{t['metal950']} {t['danger']} bold",
@@ -80,13 +81,14 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "badge.err": f"bg:{t['inactiveGroove']} {t['danger']} bold",
         "badge.active": f"bg:{t['inactiveGroove']} {t['accentEmitter']} bold",
         "cmd.preview": f"bg:{t['metal950']} {t['metal300']}",
-        # Recessed console output
+        # Recessed console output (cyan differentiates model output from dim Modal logs)
         "console": f"bg:{t['metal950']} {t['textPrimary']}",
+        "console.model": f"bg:{t['metal950']} {t['accentEmitter']}",
         "console.stream": f"bg:{t['metal950']} {t['metal100']}",
-        "console.ok": f"bg:{t['metal950']} {t['success']}",
+        "console.ok": f"bg:{t['metal950']} {t['success']} bold",
         "console.warn": f"bg:{t['metal950']} {t['warning']}",
         "console.err": f"bg:{t['metal950']} {t['danger']} bold",
-        "console.dim": f"bg:{t['metal950']} {t['textSecondary']}",
+        "console.dim": f"bg:{t['metal950']} {t['textDisabled']}",
         # Footer / keybind bar
         "footer": f"bg:{t['metal950']} {t['textSecondary']}",
         "footer.key": f"bg:{t['inactiveGroove']} {t['metal100']} bold",

@@ -1,15 +1,17 @@
-"""Unified linutil-style Modal GPU TUI using prompt_toolkit + 3lectric6lass v1.2 tokens.
+"""Unified tabbed Modal GPU TUI using prompt_toolkit + 3lectric6lass v1.2 tokens.
 
 Architecture:
 - Thin presentation layer over pure-stdlib core/{catalog,runner,io_helpers,theme_3lg}.py.
 - TrueColor 24-bit hex parity with 3lectric6lass_Spec_v1.2 (Kitty/Wayland native).
-- Async subprocess streaming into a selectable, scrollable recessed console (#080D11).
-- Seamless $EDITOR handoff via prompt_toolkit.application.run_in_terminal().
+- Custom ConsoleLexer renders model responses (> ...) in #15FFFF cyan vs. dim Modal logs.
+- Modular HUD auto-expands the recessed console on run/stream ([z] toggles anytime).
+- Scrollable console via mouse wheel, click-to-focus, PgUp/PgDn anywhere, or [f] + j/k/Up/Down/g/G.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 import time
 from pathlib import Path
@@ -27,6 +29,94 @@ from core.catalog import (
 from core.io_helpers import atomic_write_text, edit_text_in_editor, next_numbered_path
 from core.runner import AsyncProcessRunner
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, WORDMARK, build_prompt_toolkit_style_dict
+
+_OK_FILE_RE = re.compile(r"^\[\d+/\d+\]\s+OK:\s+(\S+)")
+_FAIL_LINE_RE = re.compile(r"^\[\d+/\d+\]\s+FAIL(?::|\s+->)")
+
+
+def classify_console_line(line: str) -> str:
+    """Map a console line to a 3lectric6lass v1.2 style class."""
+    stripped = line.lstrip()
+    if stripped.startswith("> ") or stripped == ">":
+        return "class:console.model"
+    if stripped.startswith(("[ERROR]", "Traceback", "ERR ", "RuntimeError", "TimeoutError")) or _FAIL_LINE_RE.match(
+        stripped
+    ):
+        return "class:console.err"
+    if stripped.startswith(("[WARN]", "[CANCEL]", "[TIMEOUT]")):
+        return "class:console.warn"
+    if (
+        stripped.startswith(("[SAVED]", "Saved ", "--- DONE [OK]"))
+        or _OK_FILE_RE.match(stripped)
+        or (stripped.startswith("Finished:") and "saved" in stripped.lower())
+    ):
+        return "class:console.ok"
+    if stripped.startswith(
+        (
+            "Stopping app",
+            "Runner terminated",
+            "✓ App completed",
+            "https://modal.com/",
+            "Initialized.",
+            "Created objects.",
+            "├──",
+            "└──",
+            "│",
+            "[worker]",
+            "$ ",
+            "--- RUN",
+            "Job: ",
+        )
+    ):
+        return "class:console.dim"
+    return "class:console"
+
+
+def detect_stage(line: str, current_stage: str) -> str:
+    """Infer live operational HUD stage from streamed Modal/worker output."""
+    stripped = line.lstrip()
+    low = stripped.lower()
+    if stripped.startswith("> "):
+        return "STREAMING"
+    if "] streaming ->" in low:
+        return "STREAMING"
+    if "] editing " in low:
+        return "EDITING"
+    if "] upscaling " in low:
+        return "UPSCALING"
+    if _OK_FILE_RE.match(stripped) or (low.startswith("finished:") and "saved" in low):
+        return "SAVED"
+    if "downloading" in low:
+        return "DOWNLOADING"
+    if "starting llama-server" in low or "loading" in low or "lazy-loading" in low:
+        return "LOADING MODEL"
+    if "llama-server ready" in low or "model ready" in low:
+        return "MODEL READY"
+    if "stopping app" in low or "runner terminated" in low:
+        return "FINISHING"
+    if "initialized" in low or "created objects" in low:
+        return "BOOTING WORKER"
+    return current_stage
+
+
+def extract_saved_artifact(line: str, current_file: str, current_dir: str) -> tuple[str, str]:
+    """Extract saved filename and output directory from runner stdout lines."""
+    stripped = line.strip()
+    m = _OK_FILE_RE.match(stripped)
+    if m:
+        current_file = m.group(1)
+    if "->" in stripped and ("saved" in stripped.lower() or "outputs" in stripped.lower()):
+        tail = stripped.split("->")[-1].strip()
+        if tail.startswith("/") or tail.startswith("~"):
+            current_dir = tail
+    return current_file, current_dir
+
+
+def format_saved_path(saved_file: str, saved_dir: str) -> str:
+    """Combine extracted output directory and filename into a clean display path."""
+    if saved_dir and saved_file:
+        return str(Path(saved_dir) / saved_file)
+    return saved_dir or saved_file
 
 
 def run_tui(tabs: list[TabSpec]) -> int:
@@ -47,6 +137,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         )
         from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
         from prompt_toolkit.layout.layout import Layout
+        from prompt_toolkit.lexers import Lexer
         from prompt_toolkit.output import ColorDepth
         from prompt_toolkit.styles import Style
         from prompt_toolkit.widgets import Frame, TextArea
@@ -57,6 +148,20 @@ def run_tui(tabs: list[TabSpec]) -> int:
             "(or pip install prompt_toolkit). Headless modes (--list/--check/--preview) require no deps."
         ) from exc
 
+    class ConsoleLexer(Lexer):
+        """Colorize model responses in #15FFFF cyan and dim Modal lifecycle noise."""
+
+        def lex_document(self, document: Any) -> Any:
+            lines = document.lines
+
+            def _get_line(lineno: int) -> list[tuple[str, str]]:
+                if 0 <= lineno < len(lines):
+                    text = lines[lineno]
+                    return [(classify_console_line(text), text)]
+                return []
+
+            return _get_line
+
     runner = AsyncProcessRunner()
     tab_idx = 0
     entry_idx_by_tab: dict[str, int] = {t.tab_id: 0 for t in tabs}
@@ -66,15 +171,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
         for e in t.entries:
             state_by_entry[f"{t.tab_id}/{e.entry_id}"] = initial_state_for_entry(e)
 
-    # Inline edit modal state
+    # Inline edit & modular HUD state
     editing_param: ParamSpec | None = None
     edit_buffer = Buffer(multiline=False)
+    console_expanded: bool = False
+    app_ref: list[Any] = [None]
 
     # Live run telemetry
     run_started_at: float | None = None
     last_cost_usd: float | None = None
     last_rc: int | None = None
-    status_note: str = "READY"
+    op_stage: str = "IDLE"
+    last_saved_file: str = ""
+    last_saved_dir: str = ""
     active_task: asyncio.Task[None] | None = None
     timer_task: asyncio.Task[None] | None = None
 
@@ -83,8 +192,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
         read_only=True,
         scrollbar=True,
         wrap_lines=True,
+        focusable=True,
+        lexer=ConsoleLexer(),
         style="class:console",
     )
+
+    def is_console_active_now() -> bool:
+        app_obj = app_ref[0]
+        return app_obj is not None and bool(app_obj.layout.has_focus(console_area))
 
     def current_tab() -> TabSpec:
         return tabs[tab_idx]
@@ -104,17 +219,28 @@ def run_tui(tabs: list[TabSpec]) -> int:
             return None
         return e.params[max(0, min(param_idx, len(e.params) - 1))]
 
-    def append_console(line: str) -> None:
+    def append_console(line: str, *, follow: bool = True) -> None:
         doc = console_area.buffer.document
+        was_at_bottom = doc.cursor_position_row >= max(0, doc.line_count - 2)
         new_text = doc.text + line + "\n"
-        # Cap scrollback at 4000 lines to keep TUI responsive
         lines = new_text.splitlines()
         if len(lines) > 4000:
             new_text = "\n".join(lines[-4000:]) + "\n"
+        if follow and was_at_bottom:
+            cursor_pos = len(new_text)
+        else:
+            cursor_pos = min(doc.cursor_position, len(new_text))
         console_area.buffer.set_document(
-            type(doc)(text=new_text, cursor_position=len(new_text)),
+            type(doc)(text=new_text, cursor_position=cursor_pos),
             bypass_readonly=True,
         )
+
+    def scroll_console(delta_lines: int) -> None:
+        buf = console_area.buffer
+        if delta_lines < 0:
+            buf.cursor_up(count=-delta_lines)
+        elif delta_lines > 0:
+            buf.cursor_down(count=delta_lines)
 
     def active_gpu_label(entry: RunnerEntry, st: dict[str, Any]) -> tuple[str, str]:
         if entry.kind == "local":
@@ -132,9 +258,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
         elapsed_str = f"{time.monotonic() - run_started_at:05.1f}s" if run_started_at is not None else "000.0s"
         cost_str = f"${last_cost_usd:.4f}" if last_cost_usd is not None else "$0.0000"
         if runner.is_running:
-            state_badge = ("class:header.warn", f" [RUNNING {elapsed_str}] ")
+            state_badge = ("class:header.stage", f" [{op_stage} {elapsed_str}] ")
         elif last_rc is None:
-            state_badge = ("class:header.ok", f" [{status_note}] ")
+            state_badge = ("class:header.ok", f" [{op_stage}] ")
         elif last_rc == 0:
             state_badge = ("class:header.ok", f" [OK rc=0 | {cost_str}] ")
         else:
@@ -147,6 +273,27 @@ def run_tui(tabs: list[TabSpec]) -> int:
             ("class:header.meta", f"GPU: {gpu} ({rate})  │  "),
             state_badge,
         ]
+
+    def render_hud_strip() -> list[tuple[str, str]]:
+        """Compact 1-line HUD shown when console is expanded so model + saved path stay visible."""
+        e = current_entry()
+        st = current_state()
+        prompt_val = str(st.get("prompt", "")).strip()
+        prompt_snip = (prompt_val.splitlines()[0][:36] + "...") if len(prompt_val) > 36 else (prompt_val or "")
+        saved_path = format_saved_path(last_saved_file, last_saved_dir)
+        parts: list[tuple[str, str]] = [
+            ("class:frame.label.active", f" // {e.name} "),
+            ("class:param.key", "│ "),
+            ("class:badge.active", f" STAGE:{op_stage} "),
+            ("class:panel", " "),
+        ]
+        if prompt_snip:
+            parts.append(("class:param.key", f"prompt: {prompt_snip}  "))
+        if saved_path:
+            parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
+        else:
+            parts.append(("class:param.key", "[z] split view · [f]/click focus · ↑↓/wheel scroll"))
+        return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = [("class:param.key", " // TABS\n")]
@@ -185,6 +332,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     def render_workbench() -> list[tuple[str, str]]:
         e = current_entry()
         st = current_state()
+        focused_console = is_console_active_now()
         out: list[tuple[str, str]] = [
             ("class:frame.label.active", f" // {e.name}\n"),
             ("class:param.key", f" {e.description}\n\n"),
@@ -195,7 +343,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
         for idx, p in enumerate(e.params):
             val_str = format_param_value(p, st.get(p.name, p.default))
-            is_sel = idx == param_idx
+            is_sel = idx == param_idx and not focused_console
             if is_sel:
                 out.append(("class:item.cursor", " ▸ "))
                 out.append(("class:item.selected", f"{p.label:<18} "))
@@ -248,38 +396,59 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 ("class:footer.key", " Esc "),
                 ("class:footer", " cancel inline edit "),
             ]
+        if is_console_active_now():
+            return [
+                ("class:footer.key.primary", " j/k/↑↓/PgUp/Dn "),
+                ("class:footer", " scroll  "),
+                ("class:footer.key", " g/G "),
+                ("class:footer", " top/end  "),
+                ("class:footer.key", " z "),
+                ("class:footer", " zoom HUD  "),
+                ("class:footer.key", " f/Esc "),
+                ("class:footer", " workbench  "),
+                ("class:footer.key", " e/r "),
+                ("class:footer", " edit/run  "),
+                ("class:footer.key", " q "),
+                ("class:footer", " quit "),
+            ]
         return [
             ("class:footer.key", " 1-4/Tab "),
             ("class:footer", " tabs  "),
             ("class:footer.key", " j/k "),
             ("class:footer", " params  "),
-            ("class:footer.key", " Space/Enter "),
-            ("class:footer", " edit/toggle  "),
             ("class:footer.key", " e/s/u "),
             ("class:footer", " $EDITOR/sys/clr  "),
-            ("class:footer.key", " n "),
-            ("class:footer", " new-sess  "),
+            ("class:footer.key", " z "),
+            ("class:footer", " zoom HUD  "),
+            ("class:footer.key", " f/PgUp/Dn "),
+            ("class:footer", " scroll  "),
             ("class:footer.key.primary", " r "),
             ("class:footer", " RUN  "),
             ("class:footer.key.danger", " x "),
             ("class:footer", " cancel  "),
-            ("class:footer.key", " c "),
-            ("class:footer", " clr  "),
             ("class:footer.key", " q "),
             ("class:footer", " quit "),
         ]
 
+    def console_title() -> str:
+        focus_tag = "FOCUSED" if is_console_active_now() else "RECESSED"
+        hud_tag = "HUD-ZOOM" if console_expanded else "SPLIT"
+        return f"LIVE CONSOLE ({focus_tag} · {hud_tag} · {op_stage})"
+
     # --- Layout ---
     is_editing = Condition(lambda: editing_param is not None)
+    is_console_expanded = Condition(lambda: console_expanded)
+    is_console_focused = Condition(is_console_active_now)
 
     header_win = Window(content=FormattedTextControl(render_header), height=1, style="class:header")
+    hud_strip_win = Window(content=FormattedTextControl(render_hud_strip), height=1, style="class:panel")
     tab_rail_win = Window(
         content=FormattedTextControl(render_tab_rail),
         width=Dimension(min=20, preferred=22, max=26),
         style="class:panel",
     )
     workbench_win = Window(
-        content=FormattedTextControl(render_workbench),
+        content=FormattedTextControl(render_workbench, focusable=True),
         height=Dimension(min=10, weight=2),
         style="class:panel",
     )
@@ -322,9 +491,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     Frame(tab_rail_win, title="NAVIGATION"),
                     HSplit(
                         [
-                            Frame(workbench_win, title="WORKBENCH"),
-                            Frame(inspector_win, title="PRE-FLIGHT INSPECTOR"),
-                            Frame(console_area, title="LIVE CONSOLE (RECESSED)"),
+                            ConditionalContainer(
+                                content=Frame(workbench_win, title="WORKBENCH"),
+                                filter=~is_console_expanded,
+                            ),
+                            ConditionalContainer(
+                                content=Frame(inspector_win, title="PRE-FLIGHT INSPECTOR"),
+                                filter=~is_console_expanded,
+                            ),
+                            ConditionalContainer(
+                                content=hud_strip_win,
+                                filter=is_console_expanded,
+                            ),
+                            Frame(console_area, title=console_title),
                         ],
                         width=Dimension(weight=1),
                     ),
@@ -341,25 +520,80 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     kb = KeyBindings()
     not_editing = ~is_editing
+    workbench_active = not_editing & ~is_console_focused
+    console_active = not_editing & is_console_focused
 
-    def _switch_tab(new_idx: int) -> None:
-        nonlocal tab_idx, param_idx
+    def _set_console_focus(app: Any, enabled: bool) -> None:
+        if enabled:
+            app.layout.focus(console_area)
+        else:
+            app.layout.focus(workbench_win)
+
+    def _switch_tab(app: Any, new_idx: int) -> None:
+        nonlocal tab_idx, param_idx, console_expanded
         tab_idx = new_idx % len(tabs)
         param_idx = 0
+        console_expanded = False
+        _set_console_focus(app, False)
 
     @kb.add("tab", filter=not_editing)
     def _next_tab(event: Any) -> None:
-        _switch_tab(tab_idx + 1)
+        _switch_tab(event.app, tab_idx + 1)
 
     @kb.add("s-tab", filter=not_editing)
     def _prev_tab(event: Any) -> None:
-        _switch_tab(tab_idx - 1)
+        _switch_tab(event.app, tab_idx - 1)
 
     for num_idx in range(min(9, len(tabs))):
 
         @kb.add(str(num_idx + 1), filter=not_editing)
         def _jump_tab(event: Any, _i: int = num_idx) -> None:
-            _switch_tab(_i)
+            _switch_tab(event.app, _i)
+
+    @kb.add("z", filter=not_editing)
+    def _toggle_hud_zoom(event: Any) -> None:
+        nonlocal console_expanded
+        console_expanded = not console_expanded
+        _set_console_focus(event.app, console_expanded)
+
+    @kb.add("f", filter=not_editing)
+    def _toggle_console_focus(event: Any) -> None:
+        _set_console_focus(event.app, not is_console_active_now())
+
+    @kb.add("escape", filter=console_active)
+    def _unfocus_console(event: Any) -> None:
+        nonlocal console_expanded
+        if console_expanded:
+            console_expanded = False
+        _set_console_focus(event.app, False)
+
+    # Always-available console paging (works even while Workbench is focused)
+    @kb.add("pageup", filter=not_editing)
+    def _console_pgup(event: Any) -> None:
+        scroll_console(-12)
+
+    @kb.add("pagedown", filter=not_editing)
+    def _console_pgdn(event: Any) -> None:
+        scroll_console(12)
+
+    # Console-focused scrolling
+    @kb.add("j", filter=console_active)
+    @kb.add("down", filter=console_active)
+    def _console_down(event: Any) -> None:
+        scroll_console(1)
+
+    @kb.add("k", filter=console_active)
+    @kb.add("up", filter=console_active)
+    def _console_up(event: Any) -> None:
+        scroll_console(-1)
+
+    @kb.add("g", filter=console_active)
+    def _console_top(event: Any) -> None:
+        console_area.buffer.cursor_position = 0
+
+    @kb.add("G", filter=console_active)
+    def _console_bottom(event: Any) -> None:
+        console_area.buffer.cursor_position = len(console_area.buffer.text)
 
     @kb.add("m", filter=not_editing)
     def _cycle_model(event: Any) -> None:
@@ -368,16 +602,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
         entry_idx_by_tab[t.tab_id] = (entry_idx_by_tab.get(t.tab_id, 0) + 1) % len(t.entries)
         param_idx = 0
 
-    @kb.add("j", filter=not_editing)
-    @kb.add("down", filter=not_editing)
+    @kb.add("j", filter=workbench_active)
+    @kb.add("down", filter=workbench_active)
     def _param_down(event: Any) -> None:
         nonlocal param_idx
         e = current_entry()
         if e.params:
             param_idx = (param_idx + 1) % len(e.params)
 
-    @kb.add("k", filter=not_editing)
-    @kb.add("up", filter=not_editing)
+    @kb.add("k", filter=workbench_active)
+    @kb.add("up", filter=workbench_active)
     def _param_up(event: Any) -> None:
         nonlocal param_idx
         e = current_entry()
@@ -400,8 +634,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
         run_in_terminal(_do_edit)
 
-    @kb.add("enter", filter=not_editing)
-    @kb.add(" ", filter=not_editing)
+    @kb.add("enter", filter=workbench_active)
+    @kb.add(" ", filter=workbench_active)
     def _activate_param(event: Any) -> None:
         nonlocal editing_param
         p = current_param()
@@ -441,13 +675,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
             else:
                 st[editing_param.name] = raw
             editing_param = None
-        event.app.layout.focus(workbench_win)
+        _set_console_focus(event.app, False)
 
     @kb.add("escape", filter=is_editing)
     def _cancel_inline_edit(event: Any) -> None:
         nonlocal editing_param
         editing_param = None
-        event.app.layout.focus(workbench_win)
+        _set_console_focus(event.app, False)
 
     @kb.add("e", filter=not_editing)
     def _quick_editor(event: Any) -> None:
@@ -494,7 +728,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("r", filter=not_editing)
     def _run_active(event: Any) -> None:
-        nonlocal active_task, timer_task, run_started_at, last_cost_usd, last_rc, status_note
+        nonlocal active_task, timer_task, run_started_at, last_cost_usd, last_rc
+        nonlocal op_stage, last_saved_file, last_saved_dir, console_expanded
         if runner.is_running:
             append_console("[WARN] Job already running. Press [x] to cancel first.")
             return
@@ -503,7 +738,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
         argv, extra_env = build_command(entry, st, materialize_files=True)
         run_started_at = time.monotonic()
         last_rc = None
-        status_note = "RUNNING"
+        last_saved_file = ""
+        last_saved_dir = ""
+        op_stage = "DISPATCHING"
+        # Auto-expand HUD console and focus it for immediate scroll/read visibility
+        console_expanded = True
+        _set_console_focus(event.app, True)
+
         append_console(f"--- RUN [{entry.name}] ---")
         append_console("$ " + " ".join(shlex.quote(a) for a in argv))
 
@@ -514,24 +755,34 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 app.invalidate()
                 await asyncio.sleep(0.5)
 
+        def _handle_line(line: str) -> None:
+            nonlocal op_stage, last_saved_file, last_saved_dir
+            op_stage = detect_stage(line, op_stage)
+            last_saved_file, last_saved_dir = extract_saved_artifact(line, last_saved_file, last_saved_dir)
+            append_console(line, follow=True)
+            app.invalidate()
+
         async def _exec() -> None:
-            nonlocal run_started_at, last_cost_usd, last_rc, status_note, timer_task
+            nonlocal run_started_at, last_cost_usd, last_rc, op_stage, timer_task
             try:
                 res = await runner.run(
                     argv,
                     extra_env=extra_env,
-                    on_line=lambda line: (append_console(line), app.invalidate()),
+                    on_line=_handle_line,
                 )
                 last_rc = res.returncode
                 if res.last_cost_usd is not None:
                     last_cost_usd = res.last_cost_usd
                 tag = "CANCELLED" if res.cancelled else ("OK" if res.returncode == 0 else f"ERR rc={res.returncode}")
                 cost_note = f" | est ${res.last_cost_usd:.4f}" if res.last_cost_usd is not None else ""
+                saved_path = format_saved_path(last_saved_file, last_saved_dir)
+                if saved_path:
+                    append_console(f"[SAVED] Output written to: {saved_path}")
                 append_console(f"--- DONE [{tag}] {res.elapsed_s:.1f}s{cost_note} ---")
-                status_note = tag
+                op_stage = tag
             except Exception as exc:
                 last_rc = 1
-                status_note = "ERROR"
+                op_stage = "ERROR"
                 append_console(f"[ERROR] {exc}")
             finally:
                 run_started_at = None
@@ -570,4 +821,5 @@ def run_tui(tabs: list[TabSpec]) -> int:
         full_screen=True,
         mouse_support=True,
     )
+    app_ref[0] = app
     return int(app.run() or 0)

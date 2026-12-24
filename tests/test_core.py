@@ -1,4 +1,4 @@
-"""Unit tests for 4ndr0burst core (stdlib unittest, zero third-party deps)."""
+"""Unit tests for 4ndr0burst core & TUI helpers (stdlib unittest, zero third-party deps)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from core.catalog import build_command, initial_state_for_entry, load_catalog
 from core.io_helpers import atomic_write_text, next_numbered_path
 from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
+from tui.app import classify_console_line, detect_stage, extract_saved_artifact, format_saved_path
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,9 +36,11 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertNotIn("#15FFFF", style["tab.inactive"])
         self.assertNotIn("#15FFFF", style["frame.border"])
         self.assertNotIn("#15FFFF", style["badge.cold"])
-        # Active filament carries the exact #15FFFF emitter
+        # Active filament and live model output carry the exact #15FFFF emitter
         self.assertIn("#15FFFF", style["tab.filament"])
         self.assertIn("#15FFFF", style["item.cursor"])
+        self.assertIn("#15FFFF", style["console.model"])
+        self.assertIn("#15FFFF", style["header.stage"])
 
 
 class TestCatalog(unittest.TestCase):
@@ -98,6 +101,45 @@ class TestRunner(unittest.TestCase):
         rc = asyncio.run(_go())
         self.assertEqual(rc, 0)
         self.assertEqual(lines, ["hello", "est cost $0.0012"])
+
+
+class TestConsoleHUD(unittest.TestCase):
+    def test_classify_console_line_model_cyan_vs_modal_dim(self) -> None:
+        self.assertEqual(classify_console_line("> Hello World"), "class:console.model")
+        self.assertEqual(classify_console_line("Stopping app - local entrypoint completed."), "class:console.dim")
+        self.assertEqual(classify_console_line("✓ App completed. View run at"), "class:console.dim")
+        self.assertEqual(
+            classify_console_line("[1/1] OK: echo_Hello_World_qwen4_3bit_001.md (3bit | 12 tok)"),
+            "class:console.ok",
+        )
+        self.assertEqual(classify_console_line("[SAVED] Output written to: /tmp/out.md"), "class:console.ok")
+        self.assertEqual(classify_console_line("[1/1] FAIL: timeout"), "class:console.err")
+        self.assertEqual(classify_console_line("[WARN] Job already running."), "class:console.warn")
+
+    def test_detect_stage_and_saved_artifact_extraction(self) -> None:
+        stage = "DISPATCHING"
+        stage = detect_stage("Initialized. View run at https://modal.com/...", stage)
+        self.assertEqual(stage, "BOOTING WORKER")
+        stage = detect_stage("[worker] Starting llama-server on NVIDIA L4...", stage)
+        self.assertEqual(stage, "LOADING MODEL")
+        stage = detect_stage("[worker] llama-server ready.", stage)
+        self.assertEqual(stage, "MODEL READY")
+        stage = detect_stage("> Hello World", stage)
+        self.assertEqual(stage, "STREAMING")
+
+        saved_file, saved_dir = "", ""
+        ok_line = "[1/1] OK: echo_Hello_World_qwen4_3bit_001.md (3bit | 12 tok | 0.8s)"
+        stage = detect_stage(ok_line, stage)
+        self.assertEqual(stage, "SAVED")
+        saved_file, saved_dir = extract_saved_artifact(ok_line, saved_file, saved_dir)
+        fin_line = "Finished: 1 saved, 0 failed | inference compute: ~$0.0002 -> /home/andro/qwen4/outputs"
+        saved_file, saved_dir = extract_saved_artifact(fin_line, saved_file, saved_dir)
+        self.assertEqual(
+            format_saved_path(saved_file, saved_dir),
+            "/home/andro/qwen4/outputs/echo_Hello_World_qwen4_3bit_001.md",
+        )
+        stage = detect_stage("Stopping app - local entrypoint completed.", stage)
+        self.assertEqual(stage, "FINISHING")
 
 
 if __name__ == "__main__":
