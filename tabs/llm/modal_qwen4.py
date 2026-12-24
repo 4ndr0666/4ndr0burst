@@ -65,26 +65,16 @@ hf_cache_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
 gpu_image = (
     modal.Image.from_registry(
-        "nvidia/cuda:12.8.0-devel-ubuntu22.04",
+        "ghcr.io/ggml-org/llama.cpp:server-cuda",
         add_python="3.12",
     )
     .entrypoint([])
-    .apt_install("git", "cmake", "build-essential", "libcurl4-openssl-dev")
-    .run_commands(
-        "git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp",
-        "cmake -B /opt/llama.cpp/build -S /opt/llama.cpp "
-        "-DGGML_CUDA=ON "
-        "-DCMAKE_CUDA_ARCHITECTURES='75;80;86;89' "
-        "-DLLAMA_CURL=ON "
-        "-DCMAKE_BUILD_TYPE=Release",
-        "cmake --build /opt/llama.cpp/build --target llama-server -j $(nproc)",
-    )
     .pip_install("huggingface_hub>=0.26", "hf_xet")
     .env(
         {
             "HF_HOME": CACHE_DIR,
             "HF_XET_HIGH_PERFORMANCE": "1",
-            "LLAMA_SERVER": "/opt/llama.cpp/build/bin/llama-server",
+            "LLAMA_SERVER": "/app/llama-server",
         }
     )
 )
@@ -158,7 +148,7 @@ def _build_llama_cmd(
     ctx_size: int,
     vram_gb: float,
 ) -> list[str]:
-    llama_bin = os.environ.get("LLAMA_SERVER", "/opt/llama.cpp/build/bin/llama-server")
+    llama_bin = os.environ.get("LLAMA_SERVER", "/app/llama-server")
     cmd = [
         llama_bin,
         "-m",
