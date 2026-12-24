@@ -89,6 +89,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "console.warn": f"bg:{t['metal950']} {t['warning']}",
         "console.err": f"bg:{t['metal950']} {t['danger']} bold",
         "console.dim": f"bg:{t['metal950']} {t['textDisabled']}",
+        "selected": f"bg:{t['accentEmitterShadow']} {t['metal100']} bold",
         # Footer / keybind bar
         "footer": f"bg:{t['metal950']} {t['textSecondary']}",
         "footer.key": f"bg:{t['inactiveGroove']} {t['metal100']} bold",

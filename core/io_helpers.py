@@ -176,3 +176,59 @@ def write_transport_file(text: str, *, tag: str = "prompt") -> Path:
     transport_dir.mkdir(parents=True, exist_ok=True)
     target = transport_dir / f"active_{tag}.txt"
     return atomic_write_text(target, text)
+
+
+def copy_to_clipboard(text: str) -> tuple[bool, str]:
+    """Copy text to the system clipboard (Wayland wl-copy, X11 xclip/xsel, macOS pbcopy)."""
+    candidates: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        candidates.append(["wl-copy"])
+    if shutil.which("wl-copy") and ["wl-copy"] not in candidates:
+        candidates.append(["wl-copy"])
+    if shutil.which("xclip"):
+        candidates.append(["xclip", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        candidates.append(["xsel", "--clipboard", "--input"])
+    if shutil.which("pbcopy"):
+        candidates.append(["pbcopy"])
+
+    for cmd in candidates:
+        try:
+            res = subprocess.run(
+                cmd,
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, cmd[0]
+        except Exception:
+            continue
+    return False, "none"
+
+
+def open_file_in_editor(path: Path) -> bool:
+    """Open an existing file directly in $VISUAL / $EDITOR (lf-style 'e' launch)."""
+    target = path.expanduser()
+    if not target.is_file():
+        return False
+    cmd = [*resolve_editor_cmd(), str(target)]
+    return subprocess.call(cmd) == 0
+
+
+def open_text_in_editor_scratch(text: str, *, suffix: str = ".md") -> None:
+    """Open read/scratch text (e.g. live console buffer) directly in $VISUAL / $EDITOR."""
+    fd, tmp_name = tempfile.mkstemp(prefix="4ndr0burst_view_", suffix=suffix)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        subprocess.call([*resolve_editor_cmd(), str(tmp_path)])
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass

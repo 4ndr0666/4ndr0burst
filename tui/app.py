@@ -28,9 +28,12 @@ from core.catalog import (
 )
 from core.io_helpers import (
     atomic_write_text,
+    copy_to_clipboard,
     edit_text_in_editor,
     has_fzf,
     next_numbered_path,
+    open_file_in_editor,
+    open_text_in_editor_scratch,
     pick_path_with_fzf,
 )
 from core.runner import AsyncProcessRunner
@@ -147,6 +150,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         from prompt_toolkit.layout.menus import CompletionsMenu
         from prompt_toolkit.lexers import Lexer
         from prompt_toolkit.output import ColorDepth
+        from prompt_toolkit.selection import SelectionType
         from prompt_toolkit.styles import Style
         from prompt_toolkit.widgets import Frame, TextArea
     except ImportError as exc:
@@ -210,6 +214,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     op_stage: str = "IDLE"
     last_saved_file: str = ""
     last_saved_dir: str = ""
+    last_yank_note: str = ""
     active_task: asyncio.Task[None] | None = None
     timer_task: asyncio.Task[None] | None = None
 
@@ -315,10 +320,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
         ]
         if prompt_snip:
             parts.append(("class:param.key", f"prompt: {prompt_snip}  "))
+        if last_yank_note:
+            parts.append(("class:badge.ok", f" {last_yank_note} "))
+            parts.append(("class:panel", " "))
         if saved_path:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
-        else:
-            parts.append(("class:param.key", "[z] split view · [f]/click focus · ↑↓/wheel scroll"))
+        elif not last_yank_note:
+            parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim · [i] workbench"))
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
@@ -438,18 +446,18 @@ def run_tui(tabs: list[TabSpec]) -> int:
             ]
         if is_console_active_now():
             return [
-                ("class:footer.key.primary", " j/k/↑↓/PgUp/Dn "),
+                ("class:footer.key.primary", " j/k/gg/G "),
                 ("class:footer", " scroll  "),
-                ("class:footer.key", " g/G "),
-                ("class:footer", " top/end  "),
-                ("class:footer.key", " z "),
-                ("class:footer", " zoom HUD  "),
-                ("class:footer.key", " f/Esc "),
+                ("class:footer.key.primary", " v/V "),
+                ("class:footer", " visual  "),
+                ("class:footer.key.primary", " y "),
+                ("class:footer", " yank  "),
+                ("class:footer.key.primary", " e "),
+                ("class:footer", " nvim  "),
+                ("class:footer.key.primary", " i "),
                 ("class:footer", " workbench  "),
-                ("class:footer.key", " e/r "),
-                ("class:footer", " edit/run  "),
-                ("class:footer.key", " q "),
-                ("class:footer", " quit "),
+                ("class:footer.key", " z "),
+                ("class:footer", " zoom "),
             ]
         return [
             ("class:footer.key", " 1-4/Tab "),
@@ -473,9 +481,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
         ]
 
     def console_title() -> str:
-        focus_tag = "FOCUSED" if is_console_active_now() else "RECESSED"
+        sel_state = console_area.buffer.selection_state
+        if sel_state is not None:
+            mode_tag = "VISUAL-LINE" if sel_state.type == SelectionType.LINES else "VISUAL"
+        else:
+            mode_tag = "VIM-NAV" if is_console_active_now() else "RECESSED"
         hud_tag = "HUD-ZOOM" if console_expanded else "SPLIT"
-        return f"LIVE CONSOLE ({focus_tag} · {hud_tag} · {op_stage})"
+        return f"LIVE CONSOLE ({mode_tag} · {hud_tag} · {op_stage})"
 
     # --- Layout ---
     is_editing = Condition(lambda: editing_param is not None)
@@ -618,6 +630,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
     @kb.add("escape", filter=console_active)
     def _unfocus_console(event: Any) -> None:
         nonlocal console_expanded
+        if console_area.buffer.selection_state is not None:
+            console_area.buffer.exit_selection()
+            return
         if console_expanded:
             console_expanded = False
         _set_console_focus(event.app, False)
@@ -631,7 +646,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     def _console_pgdn(event: Any) -> None:
         scroll_console(12)
 
-    # Console-focused scrolling
+    # Console-focused bindings: j/k/arrows, g/gg/G, v/V, i, y (plus lf-style e)
     @kb.add("j", filter=console_active)
     @kb.add("down", filter=console_active)
     def _console_down(event: Any) -> None:
@@ -642,13 +657,64 @@ def run_tui(tabs: list[TabSpec]) -> int:
     def _console_up(event: Any) -> None:
         scroll_console(-1)
 
+    @kb.add("left", filter=console_active)
+    def _console_left(event: Any) -> None:
+        console_area.buffer.cursor_left()
+
+    @kb.add("right", filter=console_active)
+    def _console_right(event: Any) -> None:
+        console_area.buffer.cursor_right()
+
     @kb.add("g", filter=console_active)
+    @kb.add("g", "g", filter=console_active)
     def _console_top(event: Any) -> None:
         console_area.buffer.cursor_position = 0
 
     @kb.add("G", filter=console_active)
     def _console_bottom(event: Any) -> None:
         console_area.buffer.cursor_position = len(console_area.buffer.text)
+
+    @kb.add("v", filter=console_active)
+    def _console_visual_char(event: Any) -> None:
+        buf = console_area.buffer
+        if buf.selection_state is not None and buf.selection_state.type == SelectionType.CHARACTERS:
+            buf.exit_selection()
+        else:
+            buf.start_selection(selection_type=SelectionType.CHARACTERS)
+
+    @kb.add("V", filter=console_active)
+    def _console_visual_line(event: Any) -> None:
+        buf = console_area.buffer
+        if buf.selection_state is not None and buf.selection_state.type == SelectionType.LINES:
+            buf.exit_selection()
+        else:
+            buf.start_selection(selection_type=SelectionType.LINES)
+
+    @kb.add("i", filter=console_active)
+    def _console_insert_workbench(event: Any) -> None:
+        nonlocal console_expanded
+        if console_area.buffer.selection_state is not None:
+            console_area.buffer.exit_selection()
+        console_expanded = False
+        _set_console_focus(event.app, False)
+
+    @kb.add("y", filter=console_active)
+    def _console_yank(event: Any) -> None:
+        nonlocal last_yank_note
+        buf = console_area.buffer
+        if buf.selection_state is not None:
+            text = buf.copy_selection().text
+            label = "selection"
+        else:
+            line = buf.document.current_line
+            text = line[2:] if line.startswith("> ") else line
+            label = "line"
+        if not text:
+            last_yank_note = "YANK: empty"
+            return
+        event.app.clipboard.set_text(text)
+        ok, backend = copy_to_clipboard(text)
+        last_yank_note = f"YANKED {label} ({len(text)}c via {backend})" if ok else f"YANKED {label} ({len(text)}c)"
 
     @kb.add("m", filter=not_editing)
     def _cycle_model(event: Any) -> None:
@@ -801,13 +867,40 @@ def run_tui(tabs: list[TabSpec]) -> int:
         editing_param = None
         _set_console_focus(event.app, False)
 
+    _TEXT_SUFFIXES = {".md", ".txt", ".json", ".log", ".toml", ".py", ".yaml", ".yml", ".sh", ".csv"}
+
+    def _open_console_in_nvim() -> None:
+        saved = format_saved_path(last_saved_file, last_saved_dir)
+        saved_p = Path(saved).expanduser() if saved else None
+        if saved_p is not None and saved_p.is_file() and saved_p.suffix.lower() in _TEXT_SUFFIXES:
+            run_in_terminal(lambda: open_file_in_editor(saved_p))
+        else:
+            snapshot = console_area.buffer.text
+            run_in_terminal(lambda: open_text_in_editor_scratch(snapshot, suffix=".md"))
+
     @kb.add("e", filter=not_editing)
     def _quick_editor(event: Any) -> None:
+        if is_console_active_now():
+            _open_console_in_nvim()
+            return
+        sel = current_param()
+        st = current_state()
+        if sel is not None:
+            if sel.kind in ("editor", "system_editor"):
+                _open_editor_for(sel)
+                return
+            if sel.kind in ("path", "session"):
+                cand = str(st.get(sel.name, "")).strip()
+                if cand:
+                    cp = Path(cand).expanduser()
+                    if cp.is_file() and cp.suffix.lower() in _TEXT_SUFFIXES:
+                        run_in_terminal(lambda: open_file_in_editor(cp))
+                        return
         for p in current_entry().params:
             if p.kind == "editor":
                 _open_editor_for(p)
                 return
-        append_console("[INFO] Active model has no $EDITOR prompt field.")
+        _open_console_in_nvim()
 
     @kb.add("s", filter=not_editing)
     def _quick_sys_editor(event: Any) -> None:

@@ -16,7 +16,12 @@ from core.io_helpers import (
 )
 from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
-from tui.app import classify_console_line, detect_stage, extract_saved_artifact, format_saved_path
+from tui.app import (
+    classify_console_line,
+    detect_stage,
+    extract_saved_artifact,
+    format_saved_path,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -47,6 +52,7 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertIn("#15FFFF", style["console.model"])
         self.assertIn("#15FFFF", style["header.stage"])
         self.assertIn("#15FFFF", style["completion-menu.completion.current"])
+        self.assertIn("#00666B", style["selected"])
 
 
 class TestCatalog(unittest.TestCase):
