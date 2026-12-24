@@ -1,0 +1,480 @@
+"""Batch CLI image editor for FireRed-Experimental-Turbo on Modal (locked to 2K high_detail).
+
+Runs FireRed-Image-Edit-1.1 + prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V23 (FP8)
+on a single warm Modal GPU container (L40S -> A100-40GB -> A100-80GB), saving
+lossless PNG outputs directly to your local machine with zero Gradio/browser
+timeouts and zero telemetry/dataset logging.
+
+Cost-optimized defaults (4ndr0neering-v12 audit):
+  - GPU fallback order: L40S ($1.99/hr) -> A100-40GB ($2.19/hr) -> A100-80GB ($2.69/hr)
+  - scaledown_window=20s (cuts idle tail to ~1.1c per session)
+  - Lazy-loads style LoRAs only when style != "none" (faster cold starts)
+  - On <50 GiB GPUs, offloads ~14.5 GiB text_encoder immediately after step 0 (not step N-1)
+    and guards finally cleanup to avoid redundant CPU transfers/GC on happy-path completion.
+"""
+
+import io
+import os
+import random
+import re
+from pathlib import Path
+
+import modal
+
+APP_NAME = "firered-experimental-turbo"
+SPACE_REPO_URL = "https://huggingface.co/spaces/someone-in-the-world/FireRed-Experimental-Turbo"
+TRANSFORMER_ID = "prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V23"
+PIPELINE_ID = "FireRedTeam/FireRed-Image-Edit-1.1"
+SPACE_CODE_DIR = "/opt/firered"
+
+DEFAULT_MODE = "high_detail"
+DEFAULT_STEPS = 4
+DEFAULT_STYLE = "none"
+DEFAULT_PROMPT = (
+    "Restore and upscale the image with improved clarity, recovered shadow detail, "
+    "and reduced compression artifacts. Keep all original content intact.\n"
+    "Remove noise and grain, recover fine texture in skin and fabric, and produce "
+    "a clean, sharp result.\n"
+    "Enhance and upscale the image with sharper detail, improved texture clarity, "
+    "and natural color depth. Preserve the original composition and lighting."
+)
+
+_gpu_env = os.environ.get("MODAL_GPU", "L40S,A100-40GB,A100-80GB")
+GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()]
+GPU_TYPE = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
+
+CACHE_DIR = "/cache/hf"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+VALID_STYLES = ("none", "anything2real")
+MAX_SEED = 2**31 - 1
+
+app = modal.App(APP_NAME)
+hf_cache_vol = modal.Volume.from_name("firered-edit-hf-cache", create_if_missing=True)
+
+gpu_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git")
+    .pip_install(
+        "torch==2.13.0",
+        "torchvision==0.28.0",
+        "diffusers==0.39.0",
+        "transformers==4.57.1",
+        "accelerate==1.14.0",
+        "peft==0.19.1",
+        "bitsandbytes==0.49.2",
+        "huggingface_hub",
+        "sentencepiece",
+        "hf_xet",
+        "Pillow>=10",
+        "numpy",
+    )
+    .run_commands(
+        f"GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 {SPACE_REPO_URL} {SPACE_CODE_DIR}"
+    )
+    .env({"HF_HOME": CACHE_DIR, "HF_XET_HIGH_PERFORMANCE": "1", "PYTHONPATH": SPACE_CODE_DIR})
+)
+
+
+def _gpu_rate_per_sec(gpu_name: str) -> float:
+    """Modal GPU + ~0.07/hr baseline container CPU/RAM rate in USD/sec."""
+    u = gpu_name.upper()
+    if "L40S" in u:
+        gpu_hr = 1.99
+    elif "L4" in u:
+        gpu_hr = 0.80
+    elif "A100" in u and "80" in u:
+        gpu_hr = 2.69
+    elif "A100" in u:
+        gpu_hr = 2.19
+    elif "A10" in u:
+        gpu_hr = 1.10
+    elif "H100" in u:
+        gpu_hr = 4.29
+    elif "H200" in u:
+        gpu_hr = 4.99
+    else:
+        gpu_hr = 1.99
+    return (gpu_hr + 0.07) / 3600.0
+
+
+def _patch_fp8_modules(model) -> int:
+    """JIT-upcast FP8 Linear and RMSNorm weights to activation dtype (~19 GB vs ~38 GB)."""
+    import types
+    import torch
+    from diffusers.models.normalization import RMSNorm
+
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+    def _fp8_linear_forward(self, x):
+        w = self.weight.to(x.dtype) if self.weight.dtype in fp8_dtypes else self.weight
+        b = self.bias.to(x.dtype) if (self.bias is not None and self.bias.dtype in fp8_dtypes) else self.bias
+        return torch.nn.functional.linear(x, w, b)
+
+    def _fp8_rmsnorm_forward(self, hidden_states):
+        input_dtype = hidden_states.dtype
+        variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        if self.weight is not None:
+            w = self.weight.to(input_dtype) if self.weight.dtype in fp8_dtypes else self.weight
+            if w.dtype in (torch.float16, torch.bfloat16):
+                hidden_states = hidden_states.to(w.dtype)
+            hidden_states = hidden_states * w
+            if self.bias is not None:
+                b = self.bias.to(hidden_states.dtype) if self.bias.dtype in fp8_dtypes else self.bias
+                hidden_states = hidden_states + b
+        else:
+            hidden_states = hidden_states.to(input_dtype)
+        return hidden_states
+
+    count = 0
+    for module in model.modules():
+        if isinstance(module, torch.nn.Linear) and module.weight.dtype in fp8_dtypes:
+            module.forward = types.MethodType(_fp8_linear_forward, module)
+            setattr(module, "compute_dtype", torch.bfloat16)
+            count += 1
+        elif isinstance(module, RMSNorm) and module.weight is not None and module.weight.dtype in fp8_dtypes:
+            module.forward = types.MethodType(_fp8_rmsnorm_forward, module)
+            count += 1
+    return count
+
+
+@app.cls(
+    gpu=GPU_TYPE,
+    image=gpu_image,
+    volumes={CACHE_DIR: hf_cache_vol},
+    scaledown_window=20,
+    max_containers=1,
+    timeout=600,
+    startup_timeout=900,
+)
+class FireRedEditWorker:
+    """Warm GPU worker running FireRed-Image-Edit-1.1 + Qwen-Image-Edit-Rapid-AIO-V23."""
+
+    @modal.enter()
+    def load_model(self) -> None:
+        import sys
+        import torch
+
+        if SPACE_CODE_DIR not in sys.path:
+            sys.path.insert(0, SPACE_CODE_DIR)
+
+        from qwenimage.pipeline_qwenimage_edit_plus import QwenImageEditPlusPipeline
+        from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
+        from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+        hf_cache_vol.reload()
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+        vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+
+        hub_dir = Path(CACHE_DIR) / "hub"
+        t_snap = hub_dir / f"models--{TRANSFORMER_ID.replace('/', '--')}" / "snapshots"
+        p_snap = hub_dir / f"models--{PIPELINE_ID.replace('/', '--')}" / "snapshots"
+        t_cached = t_snap.is_dir() and any(t_snap.iterdir())
+        p_cached = p_snap.is_dir() and any(p_snap.iterdir())
+        print(
+            f"[worker] Loading FireRed on {self.gpu_name} ({vram_gb:.1f} GB VRAM, cached={t_cached and p_cached})...",
+            flush=True,
+        )
+
+        transformer = QwenImageTransformer2DModel.from_pretrained(
+            TRANSFORMER_ID,
+            torch_dtype=torch.float8_e4m3fn,
+            device_map={"": self.device},
+        )
+        if not t_cached:
+            print("[worker] Committing transformer weights to Modal Volume...", flush=True)
+            hf_cache_vol.commit()
+        n_patched = _patch_fp8_modules(transformer)
+        transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
+        print(f"[worker] FP8 transformer ready ({n_patched} modules patched).", flush=True)
+
+        self.pipe = QwenImageEditPlusPipeline.from_pretrained(
+            PIPELINE_ID,
+            transformer=transformer,
+            torch_dtype=torch.bfloat16,
+        )
+        if not p_cached:
+            print("[worker] Committing pipeline weights to Modal Volume...", flush=True)
+            hf_cache_vol.commit()
+
+        # encode_prompt only reads hidden_states; dropping lm_head frees ~1 GB VRAM.
+        self.pipe.text_encoder.lm_head = torch.nn.Identity()
+        self.pipe.vae.to(self.device)
+        self.pipe.vae.enable_tiling(
+            tile_sample_min_height=1024,
+            tile_sample_min_width=1024,
+        )
+
+        # On <50 GiB GPUs (L40S / A100-40GB), offload ~14.5 GiB bf16 text_encoder
+        # immediately after encode_prompt (step 0) so denoising & 2K VAE decode have full headroom.
+        self._offload_te = vram_gb < 50.0
+        if not self._offload_te:
+            self.pipe.text_encoder.to(self.device)
+        else:
+            print(
+                f"[worker] {vram_gb:.1f} GiB VRAM (<50 GiB): text_encoder will offload after step 0.",
+                flush=True,
+            )
+
+        self.loaded_styles: set[str] = set()
+        print("[worker] Model ready on CUDA.", flush=True)
+
+    def _ensure_style_lora(self, style) -> None:
+        if not style.uses_lora or style.key in self.loaded_styles:
+            return
+        print(f"[worker] Lazy-loading style LoRA: {style.key}...", flush=True)
+        self.pipe.load_lora_weights(
+            style.repo,
+            weight_name=style.weight_name,
+            adapter_name=style.adapter_name,
+        )
+        self.loaded_styles.add(style.key)
+        hf_cache_vol.commit()
+
+    @modal.method()
+    def edit_bytes(
+        self,
+        images_bytes: list[bytes],
+        prompt: str = DEFAULT_PROMPT,
+        steps: int = DEFAULT_STEPS,
+        seed: int = -1,
+        style_key: str = DEFAULT_STYLE,
+    ) -> tuple[bytes, str, float]:
+        """Edit one or more reference images in 2K high_detail mode and return PNG bytes, summary, and USD cost."""
+        import gc
+        import sys
+        import time
+        import torch
+        from PIL import Image, ImageOps
+
+        if SPACE_CODE_DIR not in sys.path:
+            sys.path.insert(0, SPACE_CODE_DIR)
+
+        from dimensions import compute_output_dimensions
+        from mode import Mode
+        from styles import style_from_value
+
+        if not images_bytes:
+            raise ValueError("At least one input image is required.")
+
+        mode_enum = Mode.HIGH_DETAIL
+        style = style_from_value(style_key)
+        raw_prompt = prompt if (prompt and prompt.strip()) else DEFAULT_PROMPT
+        final_prompt = style.build_prompt(raw_prompt)
+
+        steps = max(1, min(50, int(steps)))
+        actual_seed = random.randint(0, MAX_SEED) if seed < 0 else int(seed) % (MAX_SEED + 1)
+
+        pil_images: list[Image.Image] = []
+        for raw in images_bytes:
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
+            pil_images.append(im)
+
+        in_w, in_h = pil_images[0].size
+        out_w, out_h = compute_output_dimensions(in_w, in_h, mode_enum.max_dim)
+
+        if style.uses_lora:
+            self._ensure_style_lora(style)
+            self.pipe.enable_lora()
+            self.pipe.set_adapters([style.adapter_name], adapter_weights=[style.scale])
+        elif self.loaded_styles:
+            self.pipe.disable_lora()
+
+        t0 = time.perf_counter()
+        te_on_gpu = False
+        if self._offload_te:
+            self.pipe.text_encoder.to(self.device)
+            te_on_gpu = True
+
+        def _step_cb(pipeline, step_idx, timestep, cb_kwargs):
+            nonlocal te_on_gpu
+            if self._offload_te and te_on_gpu and step_idx == 0:
+                pipeline.text_encoder.to("cpu")
+                te_on_gpu = False
+                torch.cuda.empty_cache()
+            return cb_kwargs
+
+        try:
+            generator = torch.Generator(device=self.device).manual_seed(actual_seed)
+            result = self.pipe(
+                image=pil_images,
+                prompt=final_prompt,
+                height=out_h,
+                width=out_w,
+                num_inference_steps=steps,
+                generator=generator,
+                true_cfg_scale=1.0,
+                callback_on_step_end=_step_cb,
+                callback_on_step_end_tensor_inputs=["latents"],
+            ).images[0]
+        finally:
+            if self._offload_te and te_on_gpu:
+                self.pipe.text_encoder.to("cpu")
+                gc.collect()
+                torch.cuda.empty_cache()
+
+        buf = io.BytesIO()
+        result.save(buf, format="PNG")
+        out_bytes = buf.getvalue()
+
+        elapsed = time.perf_counter() - t0
+        est_usd = elapsed * _gpu_rate_per_sec(self.gpu_name)
+        size_mb = len(out_bytes) / (1024 * 1024)
+        summary = (
+            f"{in_w}x{in_h} -> {result.width}x{result.height}"
+            f" | {mode_enum.value} s{steps} style={style.key} seed={actual_seed}"
+            f" | {elapsed:.1f}s (~{est_usd * 100:.2f}c) | {size_mb:.1f} MB | {self.gpu_name}"
+        )
+        return out_bytes, summary, est_usd
+
+
+DEFAULT_OUT_DIR = str(Path.home() / "firered" / "edited")
+
+
+def _sanitize_stem(stem: str) -> str:
+    cleaned = re.sub(r"\s+", "_", stem.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    return cleaned or "image"
+
+
+def _next_output_path(out_dir: Path, src_stem: str, steps: int, style: str) -> Path:
+    """Return a standardized, non-colliding path: <stem>_2k_s<steps>[_<style>]_001.png."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    style_tag = f"_{style}" if style and style != "none" else ""
+    stem_prefix = f"{_sanitize_stem(src_stem)}_2k_s{steps}{style_tag}"
+    idx = 1
+    while True:
+        cand = out_dir / f"{stem_prefix}_{idx:03d}.png"
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _collect_inputs(input_path: str, pattern: str, recursive: bool) -> list[Path]:
+    src = Path(input_path).expanduser()
+    if not src.exists():
+        raise FileNotFoundError(f"Input path does not exist: {src}")
+    if src.is_file():
+        return [src]
+    if pattern:
+        matches = sorted(src.rglob(pattern) if recursive else src.glob(pattern))
+        return [p for p in matches if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+    candidates = sorted(src.rglob("*") if recursive else src.iterdir())
+    return [p for p in candidates if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
+
+
+@app.local_entrypoint()
+def main(
+    input_path: str = "",
+    manifest: str = "",
+    output_dir: str = DEFAULT_OUT_DIR,
+    prompt: str = DEFAULT_PROMPT,
+    steps: int = DEFAULT_STEPS,
+    seed: int = -1,
+    style: str = DEFAULT_STYLE,
+    combine: bool = False,
+    pattern: str = "",
+    recursive: bool = False,
+) -> None:
+    """Edit one image, a folder, or a manifest on a warm Modal GPU in 2K high_detail mode."""
+    if style not in VALID_STYLES:
+        print(f"Invalid --style '{style}'. Choose from: {', '.join(VALID_STYLES)}", flush=True)
+        return
+    effective_prompt = prompt if prompt.strip() else DEFAULT_PROMPT
+
+    if manifest:
+        mpath = Path(manifest).expanduser()
+        files = [
+            Path(line.strip()).expanduser()
+            for line in mpath.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        files = [f for f in files if f.is_file()]
+        src_root = None
+    elif input_path:
+        files = _collect_inputs(input_path, pattern=pattern, recursive=recursive)
+        src_root = Path(input_path).expanduser()
+    else:
+        print("Provide --input-path or --manifest.", flush=True)
+        return
+
+    if not files:
+        print("No supported image files found.", flush=True)
+        return
+
+    out_root = Path(output_dir).expanduser()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    worker = FireRedEditWorker()
+    print(
+        f"Job: {len(files)} file(s) ({'multi-ref combined' if combine else 'per-image'})"
+        f" | mode={DEFAULT_MODE} | steps={steps} | style={style} | seed={'random' if seed < 0 else seed}"
+        f" | out={out_root.resolve()}",
+        flush=True,
+    )
+
+    if combine:
+        stem = f"{files[0].stem}_ref{len(files)}"
+        out_path = _next_output_path(out_root, stem, steps, style)
+        print(f"[1/1] Editing {len(files)} reference image(s) -> {out_path.name} ...", flush=True)
+        try:
+            out_bytes, summary, est_usd = worker.edit_bytes.remote(
+                [p.read_bytes() for p in files],
+                prompt=effective_prompt,
+                steps=steps,
+                seed=seed,
+                style_key=style,
+            )
+            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
+            tmp_out.write_bytes(out_bytes)
+            os.replace(tmp_out, out_path)
+            print(f"[1/1] OK: {out_path.name} ({summary})", flush=True)
+            print(f"\nCompute cost: ~${est_usd:.4f} (~{est_usd * 100:.2f}c) + cold/idle window", flush=True)
+        except Exception as exc:
+            print(f"[1/1] FAIL -> {exc}", flush=True)
+            raise SystemExit(1)
+        return
+
+    total = len(files)
+    done = 0
+    failed = 0
+    total_usd = 0.0
+    for idx, img_path in enumerate(files, start=1):
+        rel = img_path.relative_to(src_root) if (src_root is not None and src_root.is_dir()) else Path(img_path.name)
+        target_dir = out_root / rel.parent
+        out_path = _next_output_path(target_dir, img_path.stem, steps, style)
+
+        print(f"[{idx}/{total}] Editing {img_path.name} -> {out_path.name} ...", flush=True)
+        try:
+            out_bytes, summary, est_usd = worker.edit_bytes.remote(
+                [img_path.read_bytes()],
+                prompt=effective_prompt,
+                steps=steps,
+                seed=seed,
+                style_key=style,
+            )
+            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
+            tmp_out.write_bytes(out_bytes)
+            os.replace(tmp_out, out_path)
+            done += 1
+            total_usd += est_usd
+            print(f"[{idx}/{total}] OK: {out_path.name} ({summary})", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"[{idx}/{total}] FAIL: {img_path.name} -> {exc}", flush=True)
+
+    print(
+        f"\nFinished: {done} edited, {failed} failed | inference compute: ~${total_usd:.4f} (~{total_usd * 100:.2f}c) -> {out_root.resolve()}",
+        flush=True,
+    )
+    if done == 0 and failed > 0:
+        raise SystemExit(1)

@@ -1,0 +1,86 @@
+[[entries]]
+id = "firered-edit"
+name = "FireRed-Image-Edit 1.1"
+description = "2K high-detail image editor (FireRed-Image-Edit-1.1 + Qwen-Image-Edit-Rapid-AIO-V23) with step-0 text-encoder offload."
+kind = "modal"
+script = "modal_firered_edit.py"
+default_gpu = "L40S"
+gpu_choices = ["L40S", "A100-40GB", "A100-80GB", "L4", "A10G"]
+scaledown_s = 20
+offload_note = "Step-0 TE->CPU"
+flags = ["2K-DETAIL", "NON-DESTRUCTIVE"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries.params]]
+name = "gpu"
+label = "GPU Tier"
+kind = "choice"
+env_var = "MODAL_GPU"
+default = "L40S"
+choices = ["L40S", "A100-40GB", "A100-80GB", "L4", "A10G"]
+help = "L40S ($1.99/hr, 48GB) recommended for 2K edits."
+
+[[entries.params]]
+name = "input_path"
+label = "Input File/Dir"
+kind = "path"
+flag = "--input-path"
+default = ""
+help = "Single image or directory of images to edit."
+
+[[entries.params]]
+name = "output_dir"
+label = "Output Dir"
+kind = "path"
+flag = "--output-dir"
+default = "~/firered/outputs"
+help = "Non-overwriting atomic output directory."
+
+[[entries.params]]
+name = "prompt"
+label = "Edit Prompt"
+kind = "str"
+flag = "--prompt"
+default = ""
+help = "Edit instruction (leave empty for script DEFAULT_PROMPT)."
+
+[[entries.params]]
+name = "style"
+label = "Style Preset"
+kind = "choice"
+flag = "--style"
+default = "high_detail"
+choices = ["high_detail", "natural", "cinematic", "anime"]
+help = "FireRed style profile."
+
+[[entries.params]]
+name = "steps"
+label = "Steps"
+kind = "int"
+flag = "--steps"
+default = 8
+help = "Inference steps (Rapid-AIO runs well at 6-8 steps)."
+
+[[entries.params]]
+name = "seed"
+label = "Seed (-1=rand)"
+kind = "int"
+flag = "--seed"
+default = -1
+help = "Fixed seed for reproducibility or -1 for random."
+
+[[entries.params]]
+name = "combine"
+label = "Combine Inputs"
+kind = "bool"
+flag = "--combine"
+default = false
+help = "Pass multiple input images together in a single edit."
+
+[[entries.params]]
+name = "recursive"
+label = "Recursive Dir"
+kind = "bool"
+flag = "--recursive"
+default = false
+help = "Recurse subdirectories when Input File/Dir is a folder."

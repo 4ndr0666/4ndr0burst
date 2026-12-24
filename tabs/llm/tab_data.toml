@@ -1,0 +1,105 @@
+[[entries]]
+id = "qwen4-abliterated"
+name = "Qwen4-35B-A3B Cloudroom"
+description = "Abliterated Qwen4-35B-A3B GGUF via llama-server with live SSE streaming, $EDITOR prompts, and rolling chat sessions."
+kind = "modal"
+script = "modal_qwen4.py"
+default_gpu = "L4"
+gpu_choices = ["L4", "A10G", "L40S", "A100-40GB", "A100-80GB"]
+scaledown_s = 20
+offload_note = "PLE->CPU + Q8_0 KV"
+flags = ["SSE-STREAM", "NON-DESTRUCTIVE"]
+preconditions = ["cmd:modal", "modal_auth", "editor"]
+
+[[entries.params]]
+name = "gpu"
+label = "GPU Tier"
+kind = "choice"
+env_var = "MODAL_GPU"
+default = "L4"
+choices = ["L4", "A10G", "L40S", "A100-40GB", "A100-80GB"]
+help = "Cheapest-viable GPU first. L4 ($0.80/hr) runs 2bit/3bit/4bit with PLE CPU offload."
+
+[[entries.params]]
+name = "quant"
+label = "Quantization"
+kind = "choice"
+flag = "--quant"
+default = "3bit"
+choices = ["2bit", "3bit", "4bit", "8bit"]
+help = "Cloudroom GGUF quant. 3bit/4bit fit on 24GB L4 with -ot per_layer_token_embd=CPU."
+
+[[entries.params]]
+name = "chat_mode"
+label = "Session Mode"
+kind = "choice"
+default = "chat"
+choices = ["chat", "one-shot"]
+help = "chat appends to rolling session_NNN.json (~$0.0001 prefill); one-shot sends a single turn."
+
+[[entries.params]]
+name = "prompt"
+label = "User Prompt"
+kind = "editor"
+flag = "--prompt-file"
+default = ""
+help = "Press [e] or Enter to compose multi-line prompt in $EDITOR (passed via --prompt-file)."
+
+[[entries.params]]
+name = "system"
+label = "System Prompt"
+kind = "system_editor"
+flag = "--system-file"
+persist_path = "~/qwen4/system_prompt.txt"
+default = ""
+help = "Optional (default empty; model is abliterated in weights). Press [s] to edit, [u] to clear."
+
+[[entries.params]]
+name = "session_file"
+label = "Session File"
+kind = "session"
+flag = "--session-file"
+persist_path = "~/qwen4/sessions"
+default = ""
+help = "Auto-incrementing rolling chat history. Press [n] to rotate to next session_NNN.json."
+
+[[entries.params]]
+name = "reasoning"
+label = "Reasoning"
+kind = "choice"
+flag = "--reasoning"
+default = "off"
+choices = ["off", "on"]
+help = "off for direct answers (matches model card benchmark); on enables <think> blocks."
+
+[[entries.params]]
+name = "temperature"
+label = "Temperature"
+kind = "float"
+flag = "--temperature"
+default = 0.6
+help = "0.6-0.7 for general/creative; 0.0 for deterministic coding."
+
+[[entries.params]]
+name = "max_tokens"
+label = "Max Tokens"
+kind = "int"
+flag = "--max-tokens"
+default = 2048
+help = "Maximum completion tokens per turn."
+
+[[entries.params]]
+name = "ctx_size"
+label = "Context Size"
+kind = "int"
+flag = "--ctx-size"
+default = 16384
+help = "llama-server context window (Q8_0 KV cache)."
+
+[[entries.params]]
+name = "output_dir"
+label = "Output Dir"
+kind = "path"
+flag = "--output-dir"
+default = "~/qwen4/outputs"
+help = "Auto-incremented markdown outputs (_001, _002), never overwritten."

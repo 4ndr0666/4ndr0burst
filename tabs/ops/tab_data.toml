@@ -1,0 +1,35 @@
+[[entries]]
+id = "modal-apps"
+name = "Modal Active Apps"
+description = "List active/stopped Modal apps to verify zero lingering containers ($0 idle burn)."
+kind = "local"
+command = ["modal", "app", "list"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries]]
+id = "modal-volumes"
+name = "Modal Volumes"
+description = "Inspect cached Hugging Face / GGUF Modal volumes (read-only; never deletes)."
+kind = "local"
+command = ["modal", "volume", "list"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries]]
+id = "modal-profile"
+name = "Modal Profile Check"
+description = "Verify active Modal workspace/profile before running GPU jobs."
+kind = "local"
+command = ["modal", "profile", "current"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]

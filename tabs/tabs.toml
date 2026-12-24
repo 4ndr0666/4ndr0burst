@@ -1,0 +1,21 @@
+# Ordered top-level tabs for 4NDR0BURST (linutil-inspired catalog)
+
+[[tabs]]
+id = "llm"
+name = "LLM"
+description = "Scale-to-zero abliterated & local-GGUF LLM runners on Modal GPUs."
+
+[[tabs]]
+id = "image-edit"
+name = "Image Edit"
+description = "High-detail 2K image editing with step-0 text-encoder offloading."
+
+[[tabs]]
+id = "upscale"
+name = "Upscale"
+description = "Diffusion super-resolution upscalers with L4-first fallback."
+
+[[tabs]]
+id = "ops"
+name = "Ops / Cost"
+description = "Zero-cost Modal app, volume cache, and environment inspection."

@@ -1,0 +1,62 @@
+[[entries]]
+id = "kandinsky-sr"
+name = "Kandinsky-ImageSR 2.0"
+description = "Kandinsky-ImageSR-2.0 diffusion upscaler with L4-first fallback, TF32, and live USD telemetry."
+kind = "modal"
+script = "modal_kandinsky_imagesr.py"
+default_gpu = "L4"
+gpu_choices = ["L4", "L40S", "A10G", "A100-40GB"]
+scaledown_s = 20
+offload_note = "TF32 + Xet Cache"
+flags = ["L4-FIRST", "NON-DESTRUCTIVE"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries.params]]
+name = "gpu"
+label = "GPU Tier"
+kind = "choice"
+env_var = "MODAL_GPU"
+default = "L4"
+choices = ["L4", "L40S", "A10G", "A100-40GB"]
+help = "L4 ($0.80/hr) is cheapest-first default for 2x/4x SR."
+
+[[entries.params]]
+name = "input_path"
+label = "Input File/Dir"
+kind = "path"
+flag = "--input-path"
+default = ""
+help = "Single image or folder to upscale."
+
+[[entries.params]]
+name = "output_dir"
+label = "Output Dir"
+kind = "path"
+flag = "--output-dir"
+default = "~/kardinsky/outputs"
+help = "Auto-incremented non-overwriting output directory."
+
+[[entries.params]]
+name = "scale"
+label = "Scale Factor"
+kind = "choice"
+flag = "--scale"
+default = "2"
+choices = ["2", "4"]
+help = "2x or 4x super-resolution."
+
+[[entries.params]]
+name = "creativity"
+label = "Creativity"
+kind = "int"
+flag = "--creativity"
+default = 4
+help = "Detail hallucination level (1-10; 4 is balanced)."
+
+[[entries.params]]
+name = "recursive"
+label = "Recursive Dir"
+kind = "bool"
+flag = "--recursive"
+default = false
+help = "Recurse subdirectories when Input File/Dir is a folder."
