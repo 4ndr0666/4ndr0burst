@@ -16,13 +16,13 @@ Source repo (David Ondrej xvBzC-o7LcA @ 15:53, Apache-2.0):
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Iterator
 
 import modal
 
@@ -269,12 +269,16 @@ def _build_messages(
     return msgs
 
 
+_hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+_HF_SECRETS = [modal.Secret.from_dict({"HF_TOKEN": _hf_token})] if _hf_token else []
+
 @app.cls(
     gpu=GPU_TYPE,
     cpu=4.0,
     memory=32768,
     image=gpu_image,
     volumes={CACHE_DIR: hf_cache_vol},
+    secrets=_HF_SECRETS,
     scaledown_window=20,
     max_containers=1,
     timeout=600,
@@ -330,15 +334,16 @@ class Qwen4Worker:
         if fh is not None:
             fh.close()
 
-    @modal.method(is_generator=True)
+    @modal.method()
     def stream_chat(
         self,
         messages: list[dict[str, str]],
+        stream_q: modal.Queue,
         temperature: float = 0.6,
         max_tokens: int = 2048,
         reasoning: str = "off",
-    ) -> Iterator[tuple[str, str, float]]:
-        """Stream token deltas from llama-server; final event is ('__DONE__', summary, est_usd)."""
+    ) -> tuple[str, float]:
+        """Stream token deltas over modal.Queue; final event is ('__DONE__', summary, est_usd)."""
         t0 = time.perf_counter()
         payload: dict = {
             "model": MODEL_ALIAS,
@@ -361,6 +366,16 @@ class Qwen4Worker:
             method="POST",
         )
         comp_tokens = 0
+        pending: list[str] = []
+        last_flush = time.perf_counter()
+
+        def _flush_pending() -> None:
+            nonlocal last_flush
+            if pending:
+                stream_q.put(("tok", "".join(pending), 0.0))
+                pending.clear()
+                last_flush = time.perf_counter()
+
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 for raw_line in resp:
@@ -383,8 +398,16 @@ class Qwen4Worker:
                         piece = delta.get("content") or ""
                         if piece:
                             comp_tokens = max(comp_tokens, 1)
-                            yield ("tok", piece, 0.0)
+                            pending.append(piece)
+                            if (
+                                "\n" in piece
+                                or sum(len(x) for x in pending) >= 24
+                                or (time.perf_counter() - last_flush) >= 0.05
+                            ):
+                                _flush_pending()
+            _flush_pending()
         except urllib.error.HTTPError as exc:
+            _flush_pending()
             err_text = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"llama-server HTTP {exc.code}: {err_text}") from exc
 
@@ -395,7 +418,8 @@ class Qwen4Worker:
             f"{self.quant} | {comp_tokens} tok | {elapsed:.1f}s ({tps:.1f} tok/s)"
             f" | ~{est_usd * 100:.2f}c | {self.gpu_name}"
         )
-        yield ("__DONE__", summary, est_usd)
+        stream_q.put(("__DONE__", summary, est_usd))
+        return summary, est_usd
 
 
 @app.local_entrypoint()
@@ -478,21 +502,34 @@ def main(
         summary = ""
         est_usd = 0.0
         try:
-            for kind, payload_str, cost in worker.stream_chat.remote_gen(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                reasoning=reasoning,
-            ):
-                if kind == "tok":
-                    pieces.append(payload_str)
-                    line_buf += payload_str
-                    while "\n" in line_buf:
-                        out_line, line_buf = line_buf.split("\n", 1)
-                        print(f"> {out_line}", flush=True)
-                elif kind == "__DONE__":
-                    summary = payload_str
-                    est_usd = cost
+            with modal.Queue.ephemeral() as stream_q:
+                call = worker.stream_chat.spawn(
+                    messages,
+                    stream_q=stream_q,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    reasoning=reasoning,
+                )
+                while True:
+                    try:
+                        kind, payload_str, cost = stream_q.get(timeout=1.0)
+                    except queue.Empty:
+                        try:
+                            summary, est_usd = call.get(timeout=0)
+                            break
+                        except TimeoutError:
+                            continue
+                    if kind == "tok":
+                        pieces.append(payload_str)
+                        line_buf += payload_str
+                        while "\n" in line_buf:
+                            out_line, line_buf = line_buf.split("\n", 1)
+                            print(f"> {out_line}", flush=True)
+                    elif kind == "__DONE__":
+                        summary = payload_str
+                        est_usd = cost
+                        break
+                call.get()
             if line_buf.strip():
                 print(f"> {line_buf}", flush=True)
 
