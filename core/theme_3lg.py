@@ -99,4 +99,12 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "dialog.body": f"bg:{t['metal850']} {t['textPrimary']}",
         "dialog.shadow": f"bg:{t['metal950']}",
         "input.field": f"bg:{t['metal950']} {t['metal100']}",
+        # Path autocomplete dropdown menu (3lectric6lass v1.2)
+        "completion-menu": f"bg:{t['metal950']} {t['textPrimary']}",
+        "completion-menu.completion": f"bg:{t['metal950']} {t['textPrimary']}",
+        "completion-menu.completion.current": f"bg:{t['metal800']} {t['accentEmitter']} bold",
+        "completion-menu.meta.completion": f"bg:{t['metal950']} {t['textSecondary']}",
+        "completion-menu.meta.completion.current": f"bg:{t['metal800']} {t['metal100']}",
+        "scrollbar.background": f"bg:{t['metal950']}",
+        "scrollbar.button": f"bg:{t['metal700']}",
     }

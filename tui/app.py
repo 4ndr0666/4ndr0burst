@@ -26,7 +26,13 @@ from core.catalog import (
     check_preconditions,
     initial_state_for_entry,
 )
-from core.io_helpers import atomic_write_text, edit_text_in_editor, next_numbered_path
+from core.io_helpers import (
+    atomic_write_text,
+    edit_text_in_editor,
+    has_fzf,
+    next_numbered_path,
+    pick_path_with_fzf,
+)
 from core.runner import AsyncProcessRunner
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, WORDMARK, build_prompt_toolkit_style_dict
 
@@ -124,6 +130,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     try:
         from prompt_toolkit.application import Application, run_in_terminal
         from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.completion import Completer, PathCompleter
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import (
@@ -137,6 +144,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         )
         from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
         from prompt_toolkit.layout.layout import Layout
+        from prompt_toolkit.layout.menus import CompletionsMenu
         from prompt_toolkit.lexers import Lexer
         from prompt_toolkit.output import ColorDepth
         from prompt_toolkit.styles import Style
@@ -173,7 +181,25 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     # Inline edit & modular HUD state
     editing_param: ParamSpec | None = None
-    edit_buffer = Buffer(multiline=False)
+
+    class _DynamicPathCompleter(Completer):
+        """Activate live filesystem PathCompleter whenever editing a path/session param."""
+
+        def __init__(self) -> None:
+            self._all_paths = PathCompleter(expanduser=True, only_directories=False)
+            self._dirs_only = PathCompleter(expanduser=True, only_directories=True)
+
+        def get_completions(self, document: Any, complete_event: Any) -> Any:
+            if editing_param is None or editing_param.kind not in ("path", "session"):
+                return
+            comp = self._dirs_only if editing_param.name.endswith("_dir") else self._all_paths
+            yield from comp.get_completions(document, complete_event)
+
+    edit_buffer = Buffer(
+        multiline=False,
+        completer=_DynamicPathCompleter(),
+        complete_while_typing=True,
+    )
     console_expanded: bool = False
     app_ref: list[Any] = [None]
 
@@ -390,6 +416,20 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     def render_footer() -> list[tuple[str, str]]:
         if editing_param is not None:
+            if editing_param.kind in ("path", "session"):
+                parts = [
+                    ("class:footer.key.primary", " Tab "),
+                    ("class:footer", " autocomplete  "),
+                ]
+                if has_fzf():
+                    parts.extend([("class:footer.key.primary", " Ctrl-F "), ("class:footer", " fzf picker  ")])
+                parts.extend([
+                    ("class:footer.key.primary", " Enter "),
+                    ("class:footer", " save  "),
+                    ("class:footer.key", " Esc "),
+                    ("class:footer", " cancel "),
+                ])
+                return parts
             return [
                 ("class:footer.key.primary", " Enter "),
                 ("class:footer", " save  "),
@@ -416,6 +456,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
             ("class:footer", " tabs  "),
             ("class:footer.key", " j/k "),
             ("class:footer", " params  "),
+            ("class:footer.key", " p "),
+            ("class:footer", " pick path  "),
             ("class:footer.key", " e/s/u "),
             ("class:footer", " $EDITOR/sys/clr  "),
             ("class:footer.key", " z "),
@@ -465,7 +507,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 [
                     Window(
                         content=FormattedTextControl(
-                            lambda: f" Edit {editing_param.label if editing_param else ''} (Enter=save, Esc=cancel):"
+                            lambda: (
+                                f" Edit {editing_param.label} (Tab=complete"
+                                + (", Ctrl-F=fzf" if has_fzf() else "")
+                                + ", Enter=save, Esc=cancel):"
+                                if editing_param and editing_param.kind in ("path", "session")
+                                else f" Edit {editing_param.label if editing_param else ''} (Enter=save, Esc=cancel):"
+                            )
                         ),
                         height=1,
                         style="class:dialog",
@@ -515,7 +563,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     root_container = FloatContainer(
         content=body,
-        floats=[Float(content=edit_dialog, width=72, height=4)],
+        floats=[
+            Float(content=edit_dialog, width=78, height=4),
+            Float(
+                xcursor=True,
+                ycursor=True,
+                content=CompletionsMenu(max_height=10, scroll_offset=1),
+            ),
+        ],
     )
 
     kb = KeyBindings()
@@ -651,10 +706,73 @@ def run_tui(tabs: list[TabSpec]) -> int:
         elif p.kind in ("editor", "system_editor"):
             _open_editor_for(p)
         else:
-            editing_param = p
-            edit_buffer.text = str(st.get(p.name, ""))
-            edit_buffer.cursor_position = len(edit_buffer.text)
-            event.app.layout.focus(edit_buffer)
+            _start_inline_edit(event.app, p)
+
+    def _start_inline_edit(app: Any, param: ParamSpec) -> None:
+        nonlocal editing_param
+        st = current_state()
+        editing_param = param
+        edit_buffer.text = str(st.get(param.name, ""))
+        edit_buffer.cursor_position = len(edit_buffer.text)
+        app.layout.focus(edit_buffer)
+        if param.kind in ("path", "session"):
+            edit_buffer.start_completion(select_first=False)
+
+    def _open_path_picker(app: Any, param: ParamSpec) -> None:
+        nonlocal editing_param
+        if not has_fzf():
+            append_console("[INFO] fzf not found on PATH — using inline PathCompleter (press Tab).")
+            _start_inline_edit(app, param)
+            return
+        st = current_state()
+        cur_val = str(st.get(param.name, ""))
+        dirs_only = param.name.endswith("_dir")
+
+        def _do_pick() -> None:
+            nonlocal editing_param
+            picked, selected = pick_path_with_fzf(
+                cur_val,
+                dirs_only=dirs_only,
+                prompt_label=param.label.upper(),
+            )
+            if picked:
+                st[param.name] = selected
+                append_console(f"[PATH] {param.label} -> {selected}")
+            editing_param = None
+
+        run_in_terminal(_do_pick)
+        _set_console_focus(app, False)
+
+    @kb.add("tab", filter=is_editing)
+    def _inline_complete_next(event: Any) -> None:
+        b = edit_buffer
+        if b.complete_state:
+            b.complete_next()
+        else:
+            b.start_completion(select_first=True)
+
+    @kb.add("s-tab", filter=is_editing)
+    def _inline_complete_prev(event: Any) -> None:
+        b = edit_buffer
+        if b.complete_state:
+            b.complete_previous()
+
+    @kb.add("c-f", filter=is_editing)
+    def _inline_open_fzf(event: Any) -> None:
+        if editing_param is not None and editing_param.kind in ("path", "session"):
+            _open_path_picker(event.app, editing_param)
+
+    @kb.add("p", filter=not_editing)
+    def _quick_path_picker(event: Any) -> None:
+        sel = current_param()
+        if sel is not None and sel.kind in ("path", "session"):
+            _open_path_picker(event.app, sel)
+            return
+        for param in current_entry().params:
+            if param.kind in ("path", "session"):
+                _open_path_picker(event.app, param)
+                return
+        append_console("[INFO] Active model has no file/directory path field.")
 
     @kb.add("enter", filter=is_editing)
     def _commit_inline_edit(event: Any) -> None:

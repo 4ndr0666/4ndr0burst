@@ -8,7 +8,12 @@ import unittest
 from pathlib import Path
 
 from core.catalog import build_command, initial_state_for_entry, load_catalog
-from core.io_helpers import atomic_write_text, next_numbered_path
+from core.io_helpers import (
+    atomic_write_text,
+    build_path_candidates_cmd,
+    next_numbered_path,
+    resolve_picker_root,
+)
 from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
 from tui.app import classify_console_line, detect_stage, extract_saved_artifact, format_saved_path
@@ -41,6 +46,7 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertIn("#15FFFF", style["item.cursor"])
         self.assertIn("#15FFFF", style["console.model"])
         self.assertIn("#15FFFF", style["header.stage"])
+        self.assertIn("#15FFFF", style["completion-menu.completion.current"])
 
 
 class TestCatalog(unittest.TestCase):
@@ -76,6 +82,21 @@ class TestIOHelpers(unittest.TestCase):
             p2 = next_numbered_path(d, "session", ".json")
             self.assertEqual(p2.name, "session_002.json")
             self.assertEqual(p1.read_text(encoding="utf-8"), '{"turns": []}\n')
+
+    def test_picker_root_and_candidates_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            sample = d / "photo.png"
+            sample.write_bytes(b"png")
+            self.assertEqual(resolve_picker_root(str(d)), d)
+            self.assertEqual(resolve_picker_root(str(sample)), d)
+            self.assertEqual(resolve_picker_root(""), Path.home())
+
+            cmd_all = build_path_candidates_cmd(d, dirs_only=False)
+            cmd_dirs = build_path_candidates_cmd(d, dirs_only=True)
+            self.assertIn(str(d), cmd_all)
+            self.assertIn(str(d), cmd_dirs)
+            self.assertTrue(("-type" in cmd_dirs and "d" in cmd_dirs) or ("--type" in cmd_dirs and "d" in cmd_dirs))
 
 
 class TestRunner(unittest.TestCase):

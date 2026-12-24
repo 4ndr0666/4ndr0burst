@@ -1,4 +1,4 @@
-"""Non-destructive file I/O, $EDITOR prompt transport, and rolling session helpers.
+"""Non-destructive file I/O, $EDITOR prompt transport, fzf path picker, and rolling session helpers.
 
 Invariants:
 - Zero deletion of user files (no rm/unlink of user artifacts).
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -89,6 +90,84 @@ def edit_text_in_editor(initial_text: str, *, suffix: str = ".md") -> tuple[bool
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def has_fzf() -> bool:
+    """Return True if the fzf fuzzy finder binary is available on PATH."""
+    return shutil.which("fzf") is not None
+
+
+def resolve_picker_root(current_value: str) -> Path:
+    """Resolve the best starting directory for interactive file/directory picking."""
+    raw = current_value.strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_dir():
+            return p
+        if p.exists() and p.parent.is_dir():
+            return p.parent
+        if p.parent.is_dir():
+            return p.parent
+    return Path.home()
+
+
+def build_path_candidates_cmd(search_root: Path, *, dirs_only: bool = False) -> list[str]:
+    """Build a fast read-only candidate-listing command (prefers fd/fdfind, falls back to find)."""
+    fd_bin = shutil.which("fd") or shutil.which("fdfind")
+    root_str = str(search_root)
+    if fd_bin:
+        cmd = [fd_bin, "--max-depth", "5", "--exclude", ".git", "--exclude", "node_modules", "--exclude", "__pycache__"]
+        if dirs_only:
+            cmd.extend(["--type", "d"])
+        cmd.extend([".", root_str])
+        return cmd
+    cmd = ["find", root_str, "-maxdepth", "5", "-not", "-path", "*/.git*"]
+    if dirs_only:
+        cmd.extend(["-type", "d"])
+    return cmd
+
+
+def pick_path_with_fzf(
+    current_value: str = "",
+    *,
+    dirs_only: bool = False,
+    prompt_label: str = "PATH",
+) -> tuple[bool, str]:
+    """Launch fzf styled with 3lectric6lass v1.2 tokens to pick a file or directory.
+
+    Intended to be invoked inside prompt_toolkit.application.run_in_terminal().
+    Returns (selected, path_str).
+    """
+    fzf_bin = shutil.which("fzf")
+    if not fzf_bin:
+        return False, current_value
+
+    root = resolve_picker_root(current_value)
+    list_cmd = build_path_candidates_cmd(root, dirs_only=dirs_only)
+    fzf_cmd = [
+        fzf_bin,
+        "--height=100%",
+        "--layout=reverse",
+        "--border",
+        f"--prompt=Ψ {prompt_label} > ",
+        f"--header=Root: {root}  (Enter=select, Esc=cancel)",
+        "--color=bg:#080D11,bg+:#172229,fg:#C7D1D5,fg+:#15FFFF,hl:#15FFFF,hl+:#8FFFFF,pointer:#15FFFF,border:#26343B,prompt:#15FFFF,header:#8D9AA0,info:#78B99A",
+    ]
+
+    lister = subprocess.Popen(list_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        picker = subprocess.Popen(fzf_cmd, stdin=lister.stdout, stdout=subprocess.PIPE, text=True)
+        if lister.stdout is not None:
+            lister.stdout.close()
+        out, _ = picker.communicate()
+        lister.wait()
+        selected = (out or "").strip()
+        if picker.returncode == 0 and selected:
+            return True, selected
+        return False, current_value
+    finally:
+        if lister.poll() is None:
+            lister.terminate()
 
 
 def write_transport_file(text: str, *, tag: str = "prompt") -> Path:
