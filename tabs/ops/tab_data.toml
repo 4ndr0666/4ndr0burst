@@ -1,4 +1,40 @@
 [[entries]]
+id = "modal-containers"
+name = "Modal Containers"
+description = "List live running Modal GPU/CPU containers right now to verify zero idle burn."
+kind = "local"
+command = ["modal", "container", "list"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries]]
+id = "modal-billing-summary"
+name = "Billing Summary"
+description = "Show this month's Modal metered cost, free storage/egress offsets, credits used, and billed total."
+kind = "local"
+command = ["modal", "billing", "summary", "--for", "this month"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries]]
+id = "modal-billing-report"
+name = "Billing by Resource"
+description = "Detailed per-app and per-GPU/resource Modal cost report for this month."
+kind = "local"
+command = ["modal", "billing", "report", "--for", "this month", "--show-resources"]
+default_gpu = "LOCAL"
+scaledown_s = 0
+offload_note = "Zero-cost CLI"
+flags = ["READ-ONLY"]
+preconditions = ["cmd:modal", "modal_auth"]
+
+[[entries]]
 id = "modal-apps"
 name = "Modal Active Apps"
 description = "List active/stopped Modal apps to verify zero lingering containers ($0 idle burn)."
