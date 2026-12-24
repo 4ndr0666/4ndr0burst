@@ -271,12 +271,14 @@ def _build_messages(
 
 @app.cls(
     gpu=GPU_TYPE,
+    cpu=4.0,
+    memory=32768,
     image=gpu_image,
     volumes={CACHE_DIR: hf_cache_vol},
     scaledown_window=20,
     max_containers=1,
     timeout=600,
-    startup_timeout=600,
+    startup_timeout=900,
 )
 class Qwen4Worker:
     """Warm GPU worker running Qwen4-35B-A3B-Cloudroom-GGUF via local llama-server."""
