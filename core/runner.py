@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import signal
 import time
 from dataclasses import dataclass
@@ -41,6 +42,8 @@ def build_clean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONUNBUFFERED"] = "1"
     env["NO_COLOR"] = "1"
     env["TERM"] = "dumb"
+    term_cols = shutil.get_terminal_size((140, 40)).columns
+    env["COLUMNS"] = str(max(100, term_cols - 34))
     if extra_env:
         env.update(extra_env)
     return env

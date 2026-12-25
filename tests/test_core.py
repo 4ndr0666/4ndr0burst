@@ -18,6 +18,7 @@ from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
 from tui.app import (
     active_nav_category,
+    build_workbench_footer_tokens,
     classify_console_line,
     detect_stage,
     extract_saved_artifact,
@@ -65,7 +66,24 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertIn("italic", style["param.desc"])
         self.assertEqual(active_nav_category("llm", True, "preset"), "presets")
         self.assertEqual(active_nav_category("llm", True, "gpu"), "models")
-        self.assertEqual(active_nav_category("ops", False, None), "tabs")
+        self.assertEqual(active_nav_category("ops", False, None, entry_count=1), "tabs")
+        self.assertEqual(active_nav_category("ops", False, None, entry_count=6), "models")
+        # Tab- & state-aware footer checks
+        llm_idle = "".join(t for _, t in build_workbench_footer_tokens("llm", True))
+        self.assertIn("new chat", llm_idle)
+        self.assertIn("one-shot", llm_idle)
+        self.assertNotIn("j/k", llm_idle)
+        self.assertNotIn("apply patch", llm_idle)
+        self.assertNotIn("continue", llm_idle)
+        llm_post = "".join(t for _, t in build_workbench_footer_tokens("llm", True, has_llm_output=True, has_verified_patch=True))
+        self.assertIn("continue", llm_post)
+        self.assertIn("apply patch", llm_post)
+        ops_bar = "".join(t for _, t in build_workbench_footer_tokens("ops", False))
+        self.assertIn("select op", ops_bar)
+        self.assertNotIn("new chat", ops_bar)
+        img_bar = "".join(t for _, t in build_workbench_footer_tokens("image-edit", True))
+        self.assertNotIn("new chat", img_bar)
+        self.assertNotIn("one-shot", img_bar)
 
 
 class TestCatalog(unittest.TestCase):
@@ -119,6 +137,12 @@ class TestIOHelpers(unittest.TestCase):
 
 
 class TestRunner(unittest.TestCase):
+    def test_clean_env_sets_wide_columns(self) -> None:
+        from core.runner import build_clean_env
+
+        env = build_clean_env()
+        self.assertGreaterEqual(int(env["COLUMNS"]), 100)
+
     def test_ansi_strip_and_cost_parse(self) -> None:
         raw = "\x1b[36m[Qwen4] done 4.2s | est cost $0.0009\x1b[0m\r\n"
         clean = strip_ansi(raw)

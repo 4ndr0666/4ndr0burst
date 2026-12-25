@@ -146,13 +146,62 @@ def format_saved_path(saved_file: str, saved_dir: str) -> str:
     return saved_dir or saved_file
 
 
-def active_nav_category(tab_id: str, has_params: bool, selected_param_name: str | None) -> str:
+def active_nav_category(
+    tab_id: str,
+    has_params: bool,
+    selected_param_name: str | None,
+    *,
+    entry_count: int = 1,
+) -> str:
     """Return which NAVIGATION section header ('tabs' | 'models' | 'presets') is contextually active."""
     if tab_id == "llm" and selected_param_name == "preset":
         return "presets"
-    if has_params:
+    if has_params or entry_count > 1:
         return "models"
     return "tabs"
+
+
+def build_workbench_footer_tokens(
+    tab_id: str,
+    has_params: bool,
+    *,
+    has_llm_output: bool = False,
+    has_verified_patch: bool = False,
+) -> list[tuple[str, str]]:
+    """Build a clean, tab- and state-aware flat-etched footer bar."""
+    tokens: list[tuple[str, str]] = [
+        ("class:footer.key", " 1-4/Tab"), ("class:footer", " tabs "), ("class:footer.sep", "│"),
+    ]
+    if tab_id == "llm":
+        tokens.extend([
+            ("class:footer.key", " Space/Enter"), ("class:footer", " edit/fzf "), ("class:footer.sep", "│"),
+            ("class:footer.key", " e"), ("class:footer", " $EDITOR "), ("class:footer.sep", "│"),
+            ("class:footer.key", " n"), ("class:footer", " new chat "), ("class:footer.sep", "│"),
+            ("class:footer.key", " o"), ("class:footer", " one-shot "), ("class:footer.sep", "│"),
+        ])
+        if has_llm_output:
+            tokens.extend([
+                ("class:footer.key", " C"), ("class:footer", " continue "), ("class:footer.sep", "│"),
+            ])
+        if has_verified_patch:
+            tokens.extend([
+                ("class:footer.key.primary", " a"), ("class:footer", " apply patch "), ("class:footer.sep", "│"),
+            ])
+    elif has_params:
+        tokens.extend([
+            ("class:footer.key", " Space/Enter"), ("class:footer", " edit/fzf "), ("class:footer.sep", "│"),
+        ])
+    else:
+        tokens.extend([
+            ("class:footer.key", " ↑/↓"), ("class:footer", " select op "), ("class:footer.sep", "│"),
+        ])
+    tokens.extend([
+        ("class:footer.key", " z"), ("class:footer", " zoom "), ("class:footer.sep", "│"),
+        ("class:footer.key.run", " r"), ("class:footer", " RUN "), ("class:footer.sep", "│"),
+        ("class:footer.key.danger", " x"), ("class:footer", " stop "), ("class:footer.sep", "│"),
+        ("class:footer.key", " q"), ("class:footer", " quit "),
+    ])
+    return tokens
 
 
 def run_tui(tabs: list[TabSpec]) -> int:
@@ -412,7 +461,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if saved_path:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
         elif not last_yank_note:
-            parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim · [C] cont · [i] workbench"))
+            cont_part = " · [C] cont" if e.tab_id == "llm" else ""
+            parts.append(("class:param.key", f"[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim{cont_part} · [i] workbench"))
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
@@ -424,6 +474,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             t.tab_id,
             bool(cur_e.params),
             sel_p.name if sel_p is not None else None,
+            entry_count=len(t.entries),
         )
 
         out: list[tuple[str, str]] = []
@@ -442,11 +493,12 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 out.append((edge_cls, " │ "))
                 out.append(("class:tab.inactive", f"[{idx + 1}] {tab_item.name:<19}\n"))
 
+        entries_title = "OPS" if t.tab_id == "ops" else "MODELS"
         if act_cat == "models":
             out.append(("class:trace.rail", "\n ┌─ "))
-            out.append(("class:nav.header.active", "// MODELS\n"))
+            out.append(("class:nav.header.active", f"// {entries_title}\n"))
         else:
-            out.append(("class:param.key", "\n // MODELS\n"))
+            out.append(("class:param.key", f"\n // {entries_title}\n"))
 
         cur_eidx = entry_idx_by_tab.get(t.tab_id, 0)
         for idx, e in enumerate(t.entries):
@@ -491,9 +543,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if est.session_bloat_warn:
                 out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
             for k_tok, k_desc in (
+                ("[n]", " new chat session"),
                 ("[o]", " one-shot (saves $)"),
-                ("[n]", " fresh session"),
-                ("[p]", " fzf multi-select"),
                 ("[a]", " apply .patch+check"),
                 ("[C]", " continue output"),
             ):
@@ -514,7 +565,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if p.kind == "files":
             s = str(val or "").strip()
             if not s:
-                return "<none — press [p] for fzf multi-select>"
+                return "<none — press Space/Enter for fzf>"
             items = [x.strip() for x in s.split(",") if x.strip()]
             if len(items) == 1:
                 return items[0]
@@ -600,51 +651,35 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if editing_param is not None:
             if editing_param.kind in ("path", "session", "files"):
                 parts = [
-                    ("class:footer.key.primary", " Tab "),
-                    ("class:footer", " autocomplete  "),
+                    ("class:footer.key", " Tab"), ("class:footer", " complete "), ("class:footer.sep", "│"),
                 ]
                 if has_fzf():
-                    parts.extend([("class:footer.key.primary", " Ctrl-F "), ("class:footer", " fzf picker  ")])
+                    parts.extend([("class:footer.key", " Ctrl-F"), ("class:footer", " fzf "), ("class:footer.sep", "│")])
                 parts.extend([
-                    ("class:footer.key.primary", " Enter "),
-                    ("class:footer", " save  "),
-                    ("class:footer.key", " Esc "),
-                    ("class:footer", " cancel "),
+                    ("class:footer.key.primary", " Enter"), ("class:footer", " save "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " Esc"), ("class:footer", " cancel "),
                 ])
                 return parts
             return [
-                ("class:footer.key.primary", " Enter "),
-                ("class:footer", " save  "),
-                ("class:footer.key", " Esc "),
-                ("class:footer", " cancel inline edit "),
+                ("class:footer.key.primary", " Enter"), ("class:footer", " save "), ("class:footer.sep", "│"),
+                ("class:footer.key", " Esc"), ("class:footer", " cancel "),
             ]
         if is_console_active_now():
             return [
-                ("class:footer.key.primary", " j/k/gg/G "),
-                ("class:footer", " scroll  "),
-                ("class:footer.key.primary", " v/V "),
-                ("class:footer", " visual  "),
-                ("class:footer.key.primary", " y "),
-                ("class:footer", " yank  "),
-                ("class:footer.key.primary", " e "),
-                ("class:footer", " nvim  "),
-                ("class:footer.key.primary", " i "),
-                ("class:footer", " workbench  "),
-                ("class:footer.key", " z "),
-                ("class:footer", " zoom "),
+                ("class:footer.key", " ↑/↓/gg/G"), ("class:footer", " scroll "), ("class:footer.sep", "│"),
+                ("class:footer.key", " v/V"), ("class:footer", " visual "), ("class:footer.sep", "│"),
+                ("class:footer.key", " y"), ("class:footer", " yank "), ("class:footer.sep", "│"),
+                ("class:footer.key", " e"), ("class:footer", " nvim "), ("class:footer.sep", "│"),
+                ("class:footer.key", " i"), ("class:footer", " workbench "), ("class:footer.sep", "│"),
+                ("class:footer.key", " z"), ("class:footer", " zoom "),
             ]
-        return [
-            ("class:footer.key", " 1-4/Tab"), ("class:footer", " tabs "), ("class:footer.sep", "│"),
-            ("class:footer.key", " j/k"), ("class:footer", " params "), ("class:footer.sep", "│"),
-            ("class:footer.key", " p"), ("class:footer", " pick "), ("class:footer.sep", "│"),
-            ("class:footer.key", " e/s/u"), ("class:footer", " edit "), ("class:footer.sep", "│"),
-            ("class:footer.key", " o/n"), ("class:footer", " 1-shot/sess "), ("class:footer.sep", "│"),
-            ("class:footer.key", " C/a"), ("class:footer", " cont/apply "), ("class:footer.sep", "│"),
-            ("class:footer.key", " z"), ("class:footer", " zoom "), ("class:footer.sep", "│"),
-            ("class:footer.key.run", " r"), ("class:footer", " RUN "), ("class:footer.sep", "│"),
-            ("class:footer.key.danger", " x"), ("class:footer", " stop "), ("class:footer.sep", "│"),
-            ("class:footer.key", " q"), ("class:footer", " quit "),
-        ]
+        e = current_entry()
+        return build_workbench_footer_tokens(
+            e.tab_id,
+            bool(e.params),
+            has_llm_output=(e.tab_id == "llm" and (bool(last_saved_file) or last_rc == 0)),
+            has_verified_patch=(last_patch_result is not None and last_patch_result.ok),
+        )
 
     def console_title() -> str:
         sel_state = console_area.buffer.selection_state
@@ -896,6 +931,10 @@ def run_tui(tabs: list[TabSpec]) -> int:
         e = current_entry()
         if e.params:
             param_idx = (param_idx + 1) % len(e.params)
+        else:
+            t = current_tab()
+            if len(t.entries) > 1:
+                entry_idx_by_tab[t.tab_id] = (entry_idx_by_tab.get(t.tab_id, 0) + 1) % len(t.entries)
 
     @kb.add("k", filter=workbench_active)
     @kb.add("up", filter=workbench_active)
@@ -904,6 +943,10 @@ def run_tui(tabs: list[TabSpec]) -> int:
         e = current_entry()
         if e.params:
             param_idx = (param_idx - 1) % len(e.params)
+        else:
+            t = current_tab()
+            if len(t.entries) > 1:
+                entry_idx_by_tab[t.tab_id] = (entry_idx_by_tab.get(t.tab_id, 0) - 1) % len(t.entries)
 
     def _open_editor_for(param: ParamSpec) -> None:
         st = current_state()
@@ -938,6 +981,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
             st[p.name] = new_val
         elif p.kind in ("editor", "system_editor"):
             _open_editor_for(p)
+        elif p.kind in ("files", "path") and has_fzf():
+            _open_path_picker(event.app, p)
         else:
             _start_inline_edit(event.app, p)
 
