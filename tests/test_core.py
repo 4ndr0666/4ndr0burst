@@ -738,5 +738,46 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertIsNone(parse_context_overflow("normal console line"))
 
 
+    def test_session_resume_transcript_and_continuation_after_restart(self) -> None:
+        import json, os, time
+        from core.llm_workbench import (
+            build_continuation_prompt,
+            find_latest_session,
+            render_session_transcript,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            s1 = sdir / "session_001.json"
+            s2 = sdir / "session_002.json"
+            s1.write_text(json.dumps([{"role": "user", "content": "old"}]), encoding="utf-8")
+            s2.write_text(
+                json.dumps([
+                    {
+                        "role": "user",
+                        "content": "Review this:\n\n=== FILE: big.user.js ===\n" + ("const x = 1;\n" * 500) + "=== END FILE: big.user.js ===",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Finding 1: ok\nFinding 2: guard url\nconst safe = true;",
+                    },
+                ]),
+                encoding="utf-8",
+            )
+            now = time.time()
+            os.utime(s1, (now - 60, now - 60))
+            os.utime(s2, (now, now))
+
+            self.assertEqual(find_latest_session(sdir), s2)
+            rendered, count = render_session_transcript(s2)
+            self.assertEqual(count, 2)
+            self.assertIn("SESSION TRANSCRIPT: session_002.json", rendered)
+            self.assertIn("[attached file: big.user.js", rendered)
+            self.assertIn("> const safe = true;", rendered)
+
+            cont = build_continuation_prompt(None, console_text="", session_path=s2)
+            self.assertIn("const safe = true;", cont)
+
+
 if __name__ == "__main__":
     unittest.main()

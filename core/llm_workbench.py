@@ -786,7 +786,12 @@ def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:
     return False, f"git apply failed: {err}"
 
 
-def build_continuation_prompt(saved_md_path: Path | None, *, console_text: str = "") -> str:
+def build_continuation_prompt(
+    saved_md_path: Path | None,
+    *,
+    console_text: str = "",
+    session_path: Path | None = None,
+) -> str:
     """Build an anchored continuation prompt from the last 3 non-empty lines of the prior response."""
     tail_lines: list[str] = []
     if saved_md_path is not None and saved_md_path.expanduser().is_file():
@@ -797,6 +802,18 @@ def build_continuation_prompt(saved_md_path: Path | None, *, console_text: str =
         else:
             lines = raw.splitlines()
         tail_lines = [ln for ln in lines if ln.strip()][-3:]
+    if not tail_lines and session_path is not None and session_path.expanduser().is_file():
+        try:
+            loaded = json.loads(session_path.expanduser().read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                for msg in reversed(loaded):
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        content = str(msg.get("content", ""))
+                        tail_lines = [ln for ln in content.splitlines() if ln.strip()][-3:]
+                        if tail_lines:
+                            break
+        except (OSError, json.JSONDecodeError):
+            pass
     if not tail_lines and console_text:
         model_lines = [ln[2:] for ln in console_text.splitlines() if ln.startswith("> ") and ln[2:].strip()]
         tail_lines = model_lines[-3:]
@@ -842,3 +859,81 @@ def parse_context_overflow(text: str) -> tuple[int, int] | None:
     if not m:
         return None
     return int(m.group(1)), int(m.group(2))
+
+
+_EMBEDDED_FILE_BLOCK_RE = re.compile(
+    r"=== FILE: ([^\n]+?) ===\n(.*?)\n=== END FILE: [^\n]+? ===",
+    re.DOTALL,
+)
+
+
+def find_latest_session(session_dir: Path) -> Path | None:
+    """Return the most recently modified non-empty session JSON file in session_dir, if any."""
+    d = session_dir.expanduser()
+    if not d.is_dir():
+        return None
+    candidates: list[tuple[float, Path]] = []
+    for p in d.glob("*.json"):
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+            if st.st_size > 2:
+                candidates.append((st.st_mtime, p))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def render_session_transcript(session_path: Path) -> tuple[str, int]:
+    """Render a session JSON file into a clean, scannable console transcript (collapsing huge embedded files).
+
+    Returns (formatted_text, message_count). Assistant lines are prefixed with '> ' for cyan styling.
+    """
+    p = session_path.expanduser()
+    if not p.is_file():
+        return "", 0
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "", 0
+    if not isinstance(loaded, list) or not loaded:
+        return "", 0
+
+    total_chars = sum(len(str(m.get("content", ""))) for m in loaded if isinstance(m, dict))
+    est_tok = (total_chars + 2) // 3 + len(loaded) * 24
+    lines: list[str] = [
+        f"--- SESSION TRANSCRIPT: {p.name} ({len(loaded)} msgs | ~{_fmt_k(est_tok)} tok) ---"
+    ]
+
+    def _collapse_file(match: re.Match[str]) -> str:
+        fname = match.group(1).strip()
+        body = match.group(2)
+        kb = max(1, len(body.encode("utf-8", errors="replace")) // 1024)
+        return f"[attached file: {fname} (~{kb} KB, collapsed)]"
+
+    turn_idx = 0
+    for msg in loaded:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "unknown")).lower()
+        content = str(msg.get("content", "")).strip()
+        if role == "user":
+            turn_idx += 1
+            cleaned = _EMBEDDED_FILE_BLOCK_RE.sub(_collapse_file, content)
+            lines.append(f"[USER #{turn_idx}]")
+            for ln in cleaned.splitlines():
+                lines.append(f"  {ln}")
+        elif role == "assistant":
+            lines.append(f"[ASSISTANT #{max(1, turn_idx)}]")
+            for ln in content.splitlines():
+                lines.append(f"> {ln}")
+        else:
+            lines.append(f"[{role.upper()}] {content[:200]}")
+        lines.append("")
+
+    lines.append(f"[CHAT] Loaded {p.name} — press [e] to reply, [C] to continue, [r] to send, or [n] for new chat.")
+    return "\n".join(lines), len(loaded)

@@ -44,8 +44,10 @@ from core.io_helpers import (
 from core.llm_workbench import (
     L4_SAFE_CTX_MAX,
     PatchCheckResult,
+    find_latest_session,
     next_ctx_tier,
     parse_context_overflow,
+    render_session_transcript,
     apply_verified_patch,
     auto_mitigate_llm_state,
     build_continuation_prompt,
@@ -77,7 +79,7 @@ def classify_console_line(line: str) -> str:
     if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CREDIT-TIP]", "[PRESET]", "[CANCEL]", "[TIMEOUT]")):
         return "class:console.warn"
     if (
-        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "[CHAT]", "[REPLY]", "Saved ", "--- DONE [OK]"))
+        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "[CHAT]", "[REPLY]", "[SESSION]", "Saved ", "--- DONE [OK]", "--- SESSION TRANSCRIPT:"))
         or _OK_FILE_RE.match(stripped)
         or (stripped.startswith("Finished:") and "saved" in stripped.lower())
     ):
@@ -335,9 +337,21 @@ def run_tui(tabs: list[TabSpec]) -> int:
     entry_idx_by_tab: dict[str, int] = {t.tab_id: 0 for t in tabs}
     param_idx = 0
     state_by_entry: dict[str, dict[str, Any]] = {}
+    resumed_startup_transcript = ""
+    resumed_startup_session = ""
     for t in tabs:
         for e in t.entries:
-            state_by_entry[f"{t.tab_id}/{e.entry_id}"] = initial_state_for_entry(e)
+            st_init = initial_state_for_entry(e)
+            if t.tab_id == "llm":
+                for _p in e.params:
+                    if _p.kind == "session" and _p.persist_path:
+                        _latest = find_latest_session(Path(_p.persist_path))
+                        if _latest is not None:
+                            st_init[_p.name] = str(_latest)
+                            resumed_startup_session = str(_latest)
+                            resumed_startup_transcript, _ = render_session_transcript(_latest)
+                        break
+            state_by_entry[f"{t.tab_id}/{e.entry_id}"] = st_init
 
     # Inline edit & modular HUD state
     editing_param: ParamSpec | None = None
@@ -373,7 +387,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     last_yank_note: str = ""
     last_patch_result: PatchCheckResult | None = None
     bloat_confirmed_sig: tuple[str, str, str, int] | None = None
-    active_chat_session: str = ""
+    active_chat_session: str = resumed_startup_session
     auto_verify_cmd_val: str = ""
     warm_containers_count: int | None = None
     active_task: asyncio.Task[None] | None = None
@@ -387,7 +401,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             break
 
     console_area = TextArea(
-        text="4NDR0BURST console ready. Select a tab/model, tune parameters, press [r] to run.\n",
+        text=(resumed_startup_transcript + "\n") if resumed_startup_transcript else "4NDR0BURST console ready. Select a tab/model, tune parameters, press [r] to run.\n",
         read_only=True,
         scrollbar=True,
         wrap_lines=True,
@@ -597,6 +611,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
             for k_tok, k_desc in (
                 ("[n]", " new chat session"),
+                ("[t]", " view transcript"),
                 ("[o]", " one-shot (saves $)"),
                 ("[a]", " apply .patch+check"),
                 ("[C]", " continue output"),
@@ -1090,6 +1105,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 nonlocal auto_verify_cmd_val
                 st[param.name] = selected
                 append_console(f"[PATH] {param.label} -> {selected}")
+                if param.kind == "session":
+                    _load_session_transcript(Path(selected), expand=False)
                 if param.name == "context_files":
                     cur_vc = str(st.get("verify_cmd", "") or "").strip()
                     if not cur_vc or cur_vc == auto_verify_cmd_val:
@@ -1254,16 +1271,52 @@ def run_tui(tabs: list[TabSpec]) -> int:
         st["chat_mode"] = "one-shot" if st.get("chat_mode") == "chat" else "chat"
         append_console(f"[SESSION] Session Mode -> {st['chat_mode']}")
 
+    def _load_session_transcript(sess_path: Path, *, expand: bool = True, app: Any = None) -> bool:
+        nonlocal console_expanded, active_chat_session
+        rendered, count = render_session_transcript(sess_path)
+        if not rendered or count == 0:
+            append_console(f"[INFO] Session {sess_path.name} is empty (no prior turns yet).")
+            return False
+        active_chat_session = str(sess_path.expanduser())
+        doc = console_area.buffer.document
+        console_area.buffer.set_document(
+            type(doc)(text=rendered + "\n", cursor_position=len(rendered) + 1),
+            bypass_readonly=True,
+        )
+        if expand and app is not None:
+            console_expanded = True
+            _set_console_focus(app, True)
+        return True
+
+    @kb.add("t", filter=not_editing)
+    def _view_session_transcript(event: Any) -> None:
+        e = current_entry()
+        if e.tab_id != "llm":
+            append_console("[INFO] [t] Transcript view is available on the LLM tab.")
+            return
+        st = current_state()
+        sess_raw = str(st.get("session_file", "") or "").strip()
+        if not sess_raw:
+            append_console("[INFO] No Session File configured.")
+            return
+        _load_session_transcript(Path(sess_raw), expand=True, app=event.app)
+
     @kb.add("n", filter=not_editing)
     def _new_session(event: Any) -> None:
-        nonlocal bloat_confirmed_sig
+        nonlocal bloat_confirmed_sig, active_chat_session
         bloat_confirmed_sig = None
+        active_chat_session = ""
         st = current_state()
         for p in current_entry().params:
             if p.kind == "session" and p.persist_path:
                 nxt = next_numbered_path(Path(p.persist_path), "session", ".json")
                 st[p.name] = str(nxt)
-                append_console(f"[SESSION] Switched to fresh session -> {nxt}")
+                doc = console_area.buffer.document
+                msg = f"[SESSION] Switched to fresh session -> {nxt}\n"
+                console_area.buffer.set_document(
+                    type(doc)(text=msg, cursor_position=len(msg)),
+                    bypass_readonly=True,
+                )
                 return
         append_console("[INFO] Active model does not use rolling chat sessions.")
 
@@ -1282,7 +1335,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
         st = current_state()
         saved = format_saved_path(last_saved_file, last_saved_dir)
         saved_p = Path(saved).expanduser() if saved else None
-        cont_prompt = build_continuation_prompt(saved_p, console_text=console_area.buffer.text)
+        sess_raw = str(st.get("session_file", "") or "").strip()
+        sess_p = Path(sess_raw).expanduser() if sess_raw else None
+        cont_prompt = build_continuation_prompt(saved_p, console_text=console_area.buffer.text, session_path=sess_p)
         st["prompt"] = cont_prompt
         console_expanded = False
         _set_console_focus(event.app, False)
