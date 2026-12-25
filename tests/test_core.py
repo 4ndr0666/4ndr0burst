@@ -692,5 +692,51 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertEqual(classify_console_line("[REPLY] Draft ready (42 chars) — press [r] to send."), "class:console.ok")
 
 
+    def test_code_density_token_estimate_and_overflow_parser(self) -> None:
+        import json
+        from core.llm_workbench import (
+            auto_mitigate_llm_state,
+            estimate_preflight_tokens,
+            load_presets,
+            parse_context_overflow,
+        )
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        with tempfile.TemporaryDirectory() as td:
+            # 180KB code session (~60K real tokens at 3.0 chars/tok, vs 45K at old //4)
+            # With 8192 max_tokens + 2048 headroom, must auto-bump 65536 -> 131072 BEFORE dispatch
+            sess = Path(td) / "session_001.json"
+            sess.write_text(
+                json.dumps([
+                    {"role": "user", "content": "a" * 165_000},
+                    {"role": "assistant", "content": "b" * 15_000},
+                ]),
+                encoding="utf-8",
+            )
+            st = {
+                "gpu": "L4",
+                "preset": "general",
+                "context_files": "",
+                "prompt": "Continue verbatim.",
+                "system": "",
+                "chat_mode": "chat",
+                "session_file": str(sess),
+                "ctx_size": 65536,
+                "max_tokens": 8192,
+            }
+            est = estimate_preflight_tokens(st, presets)
+            self.assertEqual(est.status, "OVER")
+            self.assertEqual(est.recommended_ctx, 131072)
+            auto_mitigate_llm_state(st, presets)
+            self.assertEqual(st["ctx_size"], 131072)
+
+        err_line = (
+            '[1/1] FAIL: llama-server HTTP 400: {"error":{"code":400,'
+            '"type":"exceed_context_size_error","n_prompt_tokens":65602,"n_ctx":65536}}'
+        )
+        self.assertEqual(parse_context_overflow(err_line), (65602, 65536))
+        self.assertIsNone(parse_context_overflow("normal console line"))
+
+
 if __name__ == "__main__":
     unittest.main()

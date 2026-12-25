@@ -274,6 +274,7 @@ def estimate_preflight_tokens(
     prompt_chars = max(0, (len(eff_prompt) + len(eff_system)) - file_chars)
 
     session_chars = 0
+    session_msgs = 0
     chat_mode = str(state.get("chat_mode", "chat"))
     if chat_mode == "chat":
         sess_raw = str(state.get("session_file", "") or "").strip()
@@ -286,6 +287,7 @@ def estimate_preflight_tokens(
                         for msg in loaded:
                             if isinstance(msg, dict):
                                 session_chars += len(str(msg.get("content", "")))
+                                session_msgs += 1
                 except (OSError, json.JSONDecodeError):
                     pass
 
@@ -298,9 +300,10 @@ def estimate_preflight_tokens(
     except (TypeError, ValueError):
         max_tokens = 8192
 
-    prompt_tokens = max(0, (prompt_chars + 3) // 4)
-    file_tokens = max(0, (file_chars + 3) // 4)
-    session_tokens = max(0, (session_chars + 3) // 4)
+    # Code/JSON/Unicode averages ~3.0 chars/token on BPE tokenizers (4.0 under-counts code and causes HTTP 400).
+    prompt_tokens = max(0, (prompt_chars + 2) // 3)
+    file_tokens = max(0, (file_chars + 2) // 3)
+    session_tokens = max(0, (session_chars + 2) // 3 + session_msgs * 24)
     input_tokens = prompt_tokens + file_tokens + session_tokens
     needed_total = input_tokens + max_tokens + 2048
     pct = (input_tokens / ctx_size) * 100.0
@@ -826,3 +829,16 @@ def parse_warm_containers(output: str) -> tuple[int, list[str]]:
             if parts and parts[0].startswith("ta-"):
                 apps.append(parts[2] if len(parts) >= 3 else parts[0])
     return len(apps), apps
+
+
+_CTX_OVERFLOW_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)\s*,\s*"n_ctx"\s*:\s*(\d+)')
+
+
+def parse_context_overflow(text: str) -> tuple[int, int] | None:
+    """Extract (n_prompt_tokens, n_ctx) from a llama-server exceed_context_size_error message."""
+    if not text or "exceed_context_size_error" not in text:
+        return None
+    m = _CTX_OVERFLOW_RE.search(text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))

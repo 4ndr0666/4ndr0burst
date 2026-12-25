@@ -42,7 +42,10 @@ from core.io_helpers import (
     pick_paths_with_fzf,
 )
 from core.llm_workbench import (
+    L4_SAFE_CTX_MAX,
     PatchCheckResult,
+    next_ctx_tier,
+    parse_context_overflow,
     apply_verified_patch,
     auto_mitigate_llm_state,
     build_continuation_prompt,
@@ -1404,8 +1407,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 app.invalidate()
                 await asyncio.sleep(0.5)
 
+        overflow_hit: tuple[int, int] | None = None
+
         def _handle_line(line: str) -> None:
-            nonlocal op_stage, last_saved_file, last_saved_dir
+            nonlocal op_stage, last_saved_file, last_saved_dir, overflow_hit
+            ov = parse_context_overflow(line)
+            if ov is not None:
+                overflow_hit = ov
             op_stage = detect_stage(line, op_stage)
             last_saved_file, last_saved_dir = extract_saved_artifact(line, last_saved_file, last_saved_dir)
             append_console(line, follow=True)
@@ -1443,6 +1451,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
                             append_console(f"[PATCH WARN] {pcheck.detail}")
                             if pcheck.patch_path:
                                 append_console(f"[PATCH WARN] Saved raw patch -> {pcheck.patch_path}")
+                if res.returncode != 0 and entry.tab_id == "llm" and overflow_hit is not None:
+                    real_tok, old_ctx = overflow_hit
+                    try:
+                        max_out = max(0, int(st.get("max_tokens", 8192)))
+                    except (TypeError, ValueError):
+                        max_out = 8192
+                    new_ctx = next_ctx_tier(real_tok + max_out + 4096)
+                    if new_ctx > old_ctx:
+                        st["ctx_size"] = new_ctx
+                        gpu_note = ""
+                        if new_ctx > L4_SAFE_CTX_MAX and str(st.get("gpu", "L4")).split(",")[0].strip() == "L4":
+                            st["gpu"] = "L40S"
+                            gpu_note = " & GPU -> L40S"
+                        append_console(
+                            f"[AUTO-FIX] Context overflow ({real_tok} > {old_ctx}) — bumped Context Size -> {new_ctx}{gpu_note}. Press [r] to retry."
+                        )
                 if res.returncode == 0 and entry.tab_id == "llm" and str(st.get("chat_mode", "chat")) == "chat":
                     nonlocal active_chat_session
                     active_chat_session = str(st.get("session_file", "") or "")
