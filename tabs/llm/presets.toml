@@ -4,6 +4,7 @@
 [[presets]]
 id = "general"
 label = "General (Raw)"
+summary = "Raw abliterated Qwen4 chat/completion with zero extra system framing."
 expects_diff = false
 system_prompt = ""
 prompt_prefix = ""
@@ -11,6 +12,7 @@ prompt_prefix = ""
 [[presets]]
 id = "audit-diff"
 label = "Audit + Unified Diff"
+summary = "Security/bug audit + single fenced git diff -u (auto-extracted & dry-run verified)."
 expects_diff = true
 system_prompt = """
 You are a senior systems and security auditor.
@@ -26,6 +28,7 @@ prompt_prefix = "Audit the attached file(s) below and produce a minimal, surgica
 [[presets]]
 id = "review-only"
 label = "Code Review (Read-Only)"
+summary = "Severity-ranked defect, race-condition, and regression audit (no diff)."
 expects_diff = false
 system_prompt = """
 You are a high-signal code reviewer. Report only real bugs, edge cases, race conditions, and regressions with exact symbol names and concrete fixes. Skip style nits and filler.
@@ -35,6 +38,7 @@ prompt_prefix = "Review the attached file(s) and list concrete defects ranked by
 [[presets]]
 id = "refactor-diff"
 label = "Refactor (Unified Diff)"
+summary = "Surgical refactor returning only a minimal unified git diff -u (auto-verified)."
 expects_diff = true
 system_prompt = """
 You are a Suckless-aligned systems engineer. Refactor only what is requested while preserving all public interfaces and behavior.
@@ -45,6 +49,7 @@ prompt_prefix = "Produce a minimal unified `git diff -u` patch for the requested
 [[presets]]
 id = "vlm-prompt"
 label = "VLM / Image Prompt Craft"
+summary = "Visually grounded prompt engineering for FireRed, Kandinsky, and Flux."
 expects_diff = false
 system_prompt = """
 You are an expert visual prompt engineer for diffusion and image-editing models (FireRed-Image-Edit, Kandinsky, Flux). Output crisp, concrete, visually grounded prompts without filler.
@@ -54,6 +59,7 @@ prompt_prefix = ""
 [[presets]]
 id = "pr-summary"
 label = "PR / Commit Summary"
+summary = "Conventional commit title + concise PR notes grounded in attached code/diff."
 expects_diff = false
 system_prompt = """
 Write a concise conventional-commit title and bulleted PR summary grounded strictly in the attached code/diff. No marketing language or fluff.

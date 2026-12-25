@@ -41,9 +41,11 @@ from core.io_helpers import (
 from core.llm_workbench import (
     PatchCheckResult,
     apply_verified_patch,
+    auto_mitigate_llm_state,
     build_continuation_prompt,
     compose_llm_payload,
     estimate_preflight_tokens,
+    format_compact_cmd_preview,
     load_presets,
     parse_warm_containers,
     verify_and_save_patch,
@@ -64,10 +66,10 @@ def classify_console_line(line: str) -> str:
         stripped
     ):
         return "class:console.err"
-    if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CANCEL]", "[TIMEOUT]")):
+    if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CREDIT-TIP]", "[PRESET]", "[CANCEL]", "[TIMEOUT]")):
         return "class:console.warn"
     if (
-        stripped.startswith(("[SAVED]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "Saved ", "--- DONE [OK]"))
+        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "Saved ", "--- DONE [OK]"))
         or _OK_FILE_RE.match(stripped)
         or (stripped.startswith("Finished:") and "saved" in stripped.lower())
     ):
@@ -185,6 +187,43 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 return []
 
             return _get_line
+
+    def ChamferedFrame(body_container: Any, title: Any = "", style: str = "class:frame.border") -> Any:
+        """Low-profile chamfered-corner container (╱ ╲ diagonal cuts, 1px hairline border, flush with metal)."""
+        title_fn = title if callable(title) else (lambda: str(title))
+
+        def _title_tokens() -> list[tuple[str, str]]:
+            t = title_fn()
+            if not t:
+                return []
+            return [("class:frame.border", "─ "), ("class:frame.label", t), ("class:frame.border", " ")]
+
+        top_row = VSplit(
+            [
+                Window(char="╱", width=1, height=1, style="class:frame.border"),
+                Window(char="─", width=1, height=1, style="class:frame.border"),
+                Window(content=FormattedTextControl(_title_tokens), height=1, dont_extend_width=True),
+                Window(char="─", height=1, style="class:frame.border"),
+                Window(char="╲", width=1, height=1, style="class:frame.border"),
+            ],
+            height=1,
+        )
+        mid_row = VSplit(
+            [
+                Window(char="│", width=1, style="class:frame.border"),
+                body_container,
+                Window(char="│", width=1, style="class:frame.border"),
+            ]
+        )
+        bot_row = VSplit(
+            [
+                Window(char="╲", width=1, height=1, style="class:frame.border"),
+                Window(char="─", height=1, style="class:frame.border"),
+                Window(char="╱", width=1, height=1, style="class:frame.border"),
+            ],
+            height=1,
+        )
+        return HSplit([top_row, mid_row, bot_row], style=style)
 
     runner = AsyncProcessRunner()
     tab_idx = 0
@@ -366,21 +405,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
         out: list[tuple[str, str]] = [("class:param.key", " // TABS\n")]
         for idx, t in enumerate(tabs):
             if idx == tab_idx:
-                out.append(("class:tab.filament", " ┃ "))
-                out.append(("class:tab.active", f"[{idx + 1}] {t.name:<13}\n"))
+                out.append(("class:tab.cold-edge", " ┃ "))
+                out.append(("class:frame.label.active", f"[{idx + 1}] {t.name:<17}\n"))
             else:
                 out.append(("class:tab.cold-edge", " │ "))
-                out.append(("class:tab.inactive", f"[{idx + 1}] {t.name:<13}\n"))
+                out.append(("class:tab.inactive", f"[{idx + 1}] {t.name:<17}\n"))
         out.append(("class:param.key", "\n // MODELS\n"))
         t = current_tab()
         cur_eidx = entry_idx_by_tab.get(t.tab_id, 0)
         for idx, e in enumerate(t.entries):
+            label = e.name[:21]
             if idx == cur_eidx:
-                out.append(("class:tab.filament", " ▸ "))
-                out.append(("class:tab.active", f"{e.name[:16]:<16}\n"))
+                out.append(("class:tab.cold-edge", " ▸ "))
+                out.append(("class:frame.label.active", f"{label:<21}\n"))
             else:
                 out.append(("class:tab.cold-edge", "   "))
-                out.append(("class:tab.inactive", f"{e.name[:16]:<16}\n"))
+                out.append(("class:tab.inactive", f"{label:<21}\n"))
         return out
 
     def format_param_value(p: ParamSpec, val: Any) -> str:
@@ -422,53 +462,68 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if is_sel:
                 out.append(("class:item.cursor", " ▸ "))
                 out.append(("class:item.selected", f"{p.label:<18} "))
-                out.append(("class:param.val.active", f"{val_str}\n"))
+                out.append(("class:param.val.active", f"{val_str} \n"))
             else:
                 out.append(("class:item.inactive", f"   {p.label:<18} "))
                 out.append(("class:param.val", f"{val_str}\n"))
         sel = current_param()
         if sel and sel.help_text:
             out.append(("class:param.key", f"\n   hint: {sel.help_text}\n"))
+        if e.tab_id == "llm" and llm_presets:
+            active_pid = str(st.get("preset", "general"))
+            out.append(("class:param.key", "   presets: "))
+            for i_p, (pid, pobj) in enumerate(llm_presets.items()):
+                if i_p > 0:
+                    out.append(("class:badge.edge", " · "))
+                if pid == active_pid:
+                    out.append(("class:frame.label.active", f"⟨{pid}⟩"))
+                else:
+                    out.append(("class:param.key", pid))
+            out.append(("class:param.key", "\n"))
+            ap = llm_presets.get(active_pid)
+            if ap and ap.summary:
+                out.append(("class:param.val", f"   preset info: {ap.preset_id} — {ap.summary}\n"))
         return out
+
+    def _etched_tag(out: list[tuple[str, str]], cls: str, label: str) -> None:
+        out.append(("class:badge.edge", "╱"))
+        out.append((cls, f" {label} "))
+        out.append(("class:badge.edge", "╲ "))
 
     def render_inspector() -> list[tuple[str, str]]:
         e = current_entry()
         st = current_state()
         gpu, rate = active_gpu_label(e, st)
-        out: list[tuple[str, str]] = [("class:param.key", " FLAGS: ")]
-        out.append(("class:badge.active", f" GPU:{gpu}({rate}) "))
-        out.append(("class:panel", " "))
+        out: list[tuple[str, str]] = [("class:param.key", " FLAGS:  ")]
+        _etched_tag(out, "class:param.val", f"GPU:{gpu}({rate})")
         if e.scaledown_s > 0:
-            out.append(("class:badge.ok", f" SCALE0:{e.scaledown_s}s "))
-            out.append(("class:panel", " "))
+            _etched_tag(out, "class:badge.cold", f"SCALE0:{e.scaledown_s}s")
         if e.offload_note:
-            out.append(("class:badge.cold", f" {e.offload_note} "))
-            out.append(("class:panel", " "))
+            _etched_tag(out, "class:badge.cold", e.offload_note)
         for flag in e.flags:
-            out.append(("class:badge.cold", f" {flag} "))
-            out.append(("class:panel", " "))
-        if e.tab_id == "llm":
-            est = estimate_preflight_tokens(st, llm_presets)
+            _etched_tag(out, "class:badge.cold", flag)
+
+        est = estimate_preflight_tokens(st, llm_presets) if e.tab_id == "llm" else None
+        if est is not None:
             tok_in = f"{est.input_tokens / 1000:.1f}K" if est.input_tokens >= 1000 else str(est.input_tokens)
             tok_ctx = f"{est.ctx_size / 1000:.0f}K" if est.ctx_size >= 1000 else str(est.ctx_size)
-            tok_cls = "class:badge.ok" if est.status == "OK" else ("class:badge.warn" if est.status == "WARN" else "class:header.err")
+            tok_cls = "class:badge.ok" if est.status == "OK" else ("class:badge.warn" if est.status == "WARN" else "class:badge.err")
             files_tag = f" +{est.file_count}F" if est.file_count else ""
-            out.append((tok_cls, f" TOK:~{tok_in}/{tok_ctx} ({est.pct:.0f}%){files_tag} "))
-            out.append(("class:panel", " "))
-        out.append(("class:panel", "\n CHECKS: "))
+            _etched_tag(out, tok_cls, f"TOK:~{tok_in}/{tok_ctx} ({est.pct:.0f}%){files_tag}")
+
+        out.append(("class:param.key", "\n CHECKS: "))
         for res in check_preconditions(e):
-            if res.ok:
-                out.append(("class:badge.ok", f" [OK] {res.label} "))
-            else:
-                out.append(("class:badge.warn", f" [WARN] {res.label} "))
-            out.append(("class:panel", " "))
+            _etched_tag(out, "class:badge.ok" if res.ok else "class:badge.warn", f"{'OK' if res.ok else 'WARN'} {res.label}")
+
+        if est is not None and est.mitigation_summary:
+            m_cls = "class:badge.err" if est.status == "OVER" else "class:badge.warn"
+            out.append(("class:param.key", "\n GUARD:  "))
+            out.append((m_cls, est.mitigation_summary))
 
         cmd, extra_env = build_command(e, st, materialize_files=False)
-        env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in extra_env.items())
-        cmd_str = " ".join(shlex.quote(x) for x in cmd)
-        full_preview = f"{env_prefix} {cmd_str}".strip()
-        out.append(("class:panel", "\n CMD: "))
-        out.append(("class:cmd.preview", f"{full_preview}"))
+        compact_preview = format_compact_cmd_preview(cmd, extra_env)
+        out.append(("class:param.key", "\n EXEC:   "))
+        out.append(("class:cmd.preview", compact_preview))
         return out
 
     def render_footer() -> list[tuple[str, str]]:
@@ -509,26 +564,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 ("class:footer", " zoom "),
             ]
         return [
-            ("class:footer.key", " 1-4/Tab "),
-            ("class:footer", " tabs  "),
-            ("class:footer.key", " j/k "),
-            ("class:footer", " params  "),
-            ("class:footer.key", " p "),
-            ("class:footer", " pick path  "),
-            ("class:footer.key", " e/s/u "),
-            ("class:footer", " edit  "),
-            ("class:footer.key", " C "),
-            ("class:footer", " cont  "),
-            ("class:footer.key", " a "),
-            ("class:footer", " apply  "),
-            ("class:footer.key", " z "),
-            ("class:footer", " zoom  "),
-            ("class:footer.key.primary", " r "),
-            ("class:footer", " RUN  "),
-            ("class:footer.key.danger", " x "),
-            ("class:footer", " cancel  "),
-            ("class:footer.key", " q "),
-            ("class:footer", " quit "),
+            ("class:footer.key", " 1-4/Tab"), ("class:footer", " tabs "), ("class:footer.sep", "│"),
+            ("class:footer.key", " j/k"), ("class:footer", " params "), ("class:footer.sep", "│"),
+            ("class:footer.key", " p"), ("class:footer", " pick "), ("class:footer.sep", "│"),
+            ("class:footer.key", " e/s/u"), ("class:footer", " edit "), ("class:footer.sep", "│"),
+            ("class:footer.key", " o/n"), ("class:footer", " 1-shot/sess "), ("class:footer.sep", "│"),
+            ("class:footer.key", " C/a"), ("class:footer", " cont/apply "), ("class:footer.sep", "│"),
+            ("class:footer.key", " z"), ("class:footer", " zoom "), ("class:footer.sep", "│"),
+            ("class:footer.key.primary", " r"), ("class:footer", " RUN "), ("class:footer.sep", "│"),
+            ("class:footer.key.danger", " x"), ("class:footer", " stop "), ("class:footer.sep", "│"),
+            ("class:footer.key", " q"), ("class:footer", " quit "),
         ]
 
     def console_title() -> str:
@@ -549,17 +594,17 @@ def run_tui(tabs: list[TabSpec]) -> int:
     hud_strip_win = Window(content=FormattedTextControl(render_hud_strip), height=1, style="class:panel")
     tab_rail_win = Window(
         content=FormattedTextControl(render_tab_rail),
-        width=Dimension(min=20, preferred=22, max=26),
+        width=Dimension(min=24, preferred=26, max=28),
         style="class:panel",
     )
     workbench_win = Window(
-        content=FormattedTextControl(render_workbench, focusable=True),
+        content=FormattedTextControl(render_workbench, focusable=True, show_cursor=False),
         height=Dimension(min=10, weight=2),
         style="class:panel",
     )
     inspector_win = Window(
         content=FormattedTextControl(render_inspector),
-        height=4,
+        height=5,
         style="class:panel",
     )
     footer_win = Window(content=FormattedTextControl(render_footer), height=1, style="class:footer")
@@ -599,22 +644,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
             header_win,
             VSplit(
                 [
-                    Frame(tab_rail_win, title="NAVIGATION"),
+                    ChamferedFrame(tab_rail_win, title="NAVIGATION"),
                     HSplit(
                         [
                             ConditionalContainer(
-                                content=Frame(workbench_win, title="WORKBENCH"),
+                                content=ChamferedFrame(workbench_win, title="WORKBENCH"),
                                 filter=~is_console_expanded,
                             ),
                             ConditionalContainer(
-                                content=Frame(inspector_win, title="PRE-FLIGHT INSPECTOR"),
+                                content=ChamferedFrame(inspector_win, title="PRE-FLIGHT INSPECTOR"),
                                 filter=~is_console_expanded,
                             ),
                             ConditionalContainer(
                                 content=hud_strip_win,
                                 filter=is_console_expanded,
                             ),
-                            Frame(console_area, title=console_title),
+                            ChamferedFrame(console_area, title=console_title),
                         ],
                         width=Dimension(weight=1),
                     ),
@@ -819,7 +864,15 @@ def run_tui(tabs: list[TabSpec]) -> int:
         elif p.kind == "choice" and p.choices:
             cur = str(st.get(p.name, p.default))
             idx = p.choices.index(cur) if cur in p.choices else -1
-            st[p.name] = p.choices[(idx + 1) % len(p.choices)]
+            new_val = p.choices[(idx + 1) % len(p.choices)]
+            st[p.name] = new_val
+            if p.name == "preset" and current_entry().tab_id == "llm" and new_val != "general":
+                est = estimate_preflight_tokens(st, llm_presets)
+                if est.session_bloat_warn:
+                    append_console(
+                        f"[PRESET] '{new_val}' carries +{est.session_tokens / 1000:.1f}K prior session tok — "
+                        "press [o] for one-shot (saves credits) or [n] for fresh session; keep chat only if prior turns are needed."
+                    )
         elif p.kind in ("editor", "system_editor"):
             _open_editor_for(p)
         else:
@@ -978,6 +1031,15 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 append_console("[SYS] Cleared system prompt (default empty).")
                 return
 
+    @kb.add("o", filter=not_editing)
+    def _toggle_oneshot(event: Any) -> None:
+        st = current_state()
+        if "chat_mode" not in st:
+            append_console("[INFO] Active model has no chat/one-shot mode toggle.")
+            return
+        st["chat_mode"] = "one-shot" if st.get("chat_mode") == "chat" else "chat"
+        append_console(f"[SESSION] Session Mode -> {st['chat_mode']}")
+
     @kb.add("n", filter=not_editing)
     def _new_session(event: Any) -> None:
         st = current_state()
@@ -1059,6 +1121,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
             return
         entry = current_entry()
         st = current_state()
+        if entry.tab_id == "llm":
+            for note in auto_mitigate_llm_state(st, llm_presets):
+                append_console(note)
         argv, extra_env = build_command(entry, st, materialize_files=True)
         run_started_at = time.monotonic()
         last_rc = None

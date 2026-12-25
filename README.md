@@ -6,7 +6,7 @@
 
 > **4NDR0MEDA Research** · Doctrine: `4ndr0neering` · UI Spec: `3lectric6lass v1.2`
 
-Unified `linutil`-style terminal workbench for scale-to-zero Modal GPU runners. Burst onto the cheapest viable cloud GPU, offload what does not need VRAM, stream output live with penny-level USD telemetry, and scale back to **\$0 in 20 seconds**.
+Unified `linutil`-style terminal workbench for scale-to-zero Modal GPU runners. Burst onto the cheapest viable cloud GPU, offload what does not need VRAM, stream output live with penny-level USD telemetry, and scale back to **$0 in 20 seconds**.
 
 ## Architecture
 
@@ -24,10 +24,10 @@ Unified `linutil`-style terminal workbench for scale-to-zero Modal GPU runners. 
 
 | Tab / Runner | Default GPU | Hourly Rate | Scale-to-Zero | Key Offload / Optimization |
 | :--- | :--- | :--- | :--- | :--- |
-| `llm/qwen4-abliterated` | `L4` | \$0.80/hr | 20s | `-ot per_layer_token_embd=CPU`, `Q8_0` KV cache, `-fa on`, `.spawn()` + `modal.Queue.ephemeral()` streaming |
-| `image-edit/firered-edit` | `L40S` | \$1.99/hr | 20s | Step-0 `text_encoder` CPU offload (`te_on_gpu` guard), `HF_XET_HIGH_PERFORMANCE=1` |
-| `upscale/kandinsky-sr` | `L4` | \$0.80/hr | 20s | `L4`-first fallback, TF32, `snapshots` volume cache check |
-| `ops/*` | `LOCAL` | \$0.00/hr | n/a | Read-only `modal container list`, `billing summary/report`, `app list`, `volume list`, `profile current` |
+| `llm/qwen4-abliterated` | `L4` | $0.80/hr | 20s | `-ot per_layer_token_embd=CPU`, `Q8_0` KV cache, `-fa on`, `.spawn()` + `modal.Queue.ephemeral()` streaming |
+| `image-edit/firered-edit` | `L40S` | $1.99/hr | 20s | Step-0 `text_encoder` CPU offload (`te_on_gpu` guard), `HF_XET_HIGH_PERFORMANCE=1` |
+| `upscale/kandinsky-sr` | `L4` | $0.80/hr | 20s | `L4`-first fallback, TF32, `snapshots` volume cache check |
+| `ops/*` | `LOCAL` | $0.00/hr | n/a | Read-only `modal container list`, `billing summary/report`, `app list`, `volume list`, `profile current` |
 
 ## Quick Start (Arch Linux)
 
@@ -50,9 +50,10 @@ python3 -m unittest discover -s tests -v
 - `1`–`4` / `Tab` / `Shift+Tab`: Switch tab (`LLM`, `Image Edit`, `Upscale`, `Ops / Cost`)
 - `m`: Cycle model within the active tab
 - `j`/`k` or `Up`/`Down`: Select parameter
-- `Space` / `Enter`: Toggle boolean, cycle enum, edit inline (`Tab` autocompletes paths, `Ctrl-F` opens `fzf`), or open `\$EDITOR`
+- `Space` / `Enter`: Toggle boolean, cycle enum, edit inline (`Tab` autocompletes paths, `Ctrl-F` opens `fzf`), or open `$EDITOR`
 - `p`: Open `fzf` picker (`fzf --multi` with `Tab` multi-select on `Context Files`)
-- `e` / `s` / `u`: `\$EDITOR` user prompt / persisted system prompt / clear system prompt
+- `e` / `s` / `u`: `$EDITOR` user prompt / persisted system prompt / clear system prompt
+- `o`: Toggle `Session Mode` (`one-shot` ↔ `chat`) to drop prior history and save credits on preset runs
 - `n`: Rotate to next numbered chat session (`session_NNN.json`, never overwrites)
 - `C` *(Shift+C)*: Load anchored continuation prompt from the last saved response (or console tail after `ERR`)
 - `a`: Apply last verified `.patch` (`git apply --recount --ignore-whitespace`) and run optional `Verify Cmd`
@@ -64,7 +65,7 @@ python3 -m unittest discover -s tests -v
 - `j` / `k` / arrows, `g` / `gg`, `G`: Scroll line-by-line, jump to top, jump to bottom
 - `v` / `V`: Toggle character-wise or line-wise visual selection
 - `y`: Yank visual selection (or current line, stripping `> ` prefix) to system clipboard (`wl-copy` / `xclip` / `xsel`)
-- `e`: Open last saved output file (or live console scratch buffer) directly in `\$EDITOR` (`nvim`)
+- `e`: Open last saved output file (or live console scratch buffer) directly in `$EDITOR` (`nvim`)
 - `i` / `Esc`: Exit visual mode / return to Workbench
 
 ## LLM Audit & Unified-Diff Workbench
@@ -78,7 +79,7 @@ python3 -m unittest discover -s tests -v
    - `pr-summary`: Conventional commit message and concise PR notes.
    *(Preset system prompts are written to a private transport file and never overwrite your persisted `~/qwen4/system_prompt.txt`.)*
 2. **Attach local files with `Context Files`**: Press **`[p]`** to open `fzf --multi` (`Tab` marks multiple files, `Enter` confirms). Attached files are packed as `=== FILE: <relpath> ===` blocks with automatic Git repo root detection.
-3. **Check the Pre-Flight Token Budget**: The Pre-Flight Inspector displays `TOK:~XK/64K (pct%) +NF` across preset, system prompt, attached files, prompt, and active `session_NNN.json` history (green `<75%`, amber `75–95%`, red `>=95%`).
+3. **Check the Pre-Flight Token Budget & Auto-Mitigation**: The Pre-Flight Inspector displays `TOK:~XK/64K (pct%) +NF` plus a `GUARD:` breakdown when `OVER` or when a preset carries stale session history. Pressing **`[r]`** while `OVER` automatically bumps `Context Size` to the next fitting tier (and `GPU Tier` to `L40S` if `>262K` on an L4), while **`[o]`** toggles `one-shot` to drop prior turns and save credits.
 4. **Optional `Verify Cmd`**: Set a local check (e.g., `node --check <file>`, `python3 -m py_compile`, `npm run check`) to run automatically after patch application.
 5. **Run (`[r]`) → Auto-Extract & Verify → Apply (`[a]`)**:
    - On completion in `audit-diff` or `refactor-diff`, `4ndr0burst` extracts the fenced `diff` block into a sibling `.patch` file and dry-runs `git apply --check --recount --ignore-whitespace` (`--recount` fixes LLM hunk line-count drift automatically).

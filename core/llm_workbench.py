@@ -1,4 +1,4 @@
-"""Pure-stdlib LLM workbench helpers: presets, context packing, token budget, diff extraction, and patch verification."""
+"""Pure-stdlib LLM workbench helpers: presets, context packing, token budget, auto-mitigation, diff extraction, and patch verification."""
 
 from __future__ import annotations
 
@@ -16,12 +16,15 @@ from core.io_helpers import atomic_write_text
 
 _DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _RAW_DIFF_RE = re.compile(r"(?m)^(?:diff --git |--- [a-zA-Z0-9_./~-]+)")
+CTX_TIERS: tuple[int, ...] = (65536, 131072, 262144, 524288, 1048576)
+L4_SAFE_CTX_MAX: int = 262144
 
 
 @dataclass(frozen=True)
 class PromptPreset:
     preset_id: str
     label: str
+    summary: str
     expects_diff: bool
     system_prompt: str
     prompt_prefix: str
@@ -30,10 +33,18 @@ class PromptPreset:
 @dataclass(frozen=True)
 class TokenEstimate:
     input_tokens: int
+    prompt_tokens: int
+    file_tokens: int
+    session_tokens: int
+    max_tokens: int
     ctx_size: int
     pct: float
     file_count: int
     status: str  # "OK" | "WARN" | "OVER"
+    recommended_ctx: int
+    recommended_gpu: str | None
+    session_bloat_warn: bool
+    mitigation_summary: str
 
 
 @dataclass(frozen=True)
@@ -45,6 +56,18 @@ class PatchCheckResult:
     detail: str
 
 
+def _fmt_k(n: int) -> str:
+    return f"{n / 1000:.1f}K" if n >= 1000 else str(n)
+
+
+def next_ctx_tier(needed_tokens: int) -> int:
+    """Return the smallest valid Qwen4 context tier >= needed_tokens (capped at 1M)."""
+    for tier in CTX_TIERS:
+        if tier >= needed_tokens:
+            return tier
+    return CTX_TIERS[-1]
+
+
 def load_presets(presets_path: Path) -> dict[str, PromptPreset]:
     """Load declarative LLM prompt presets from tabs/llm/presets.toml."""
     if not presets_path.is_file():
@@ -52,6 +75,7 @@ def load_presets(presets_path: Path) -> dict[str, PromptPreset]:
             "general": PromptPreset(
                 preset_id="general",
                 label="General (Raw)",
+                summary="Raw abliterated Qwen4 chat/completion with zero extra framing.",
                 expects_diff=False,
                 system_prompt="",
                 prompt_prefix="",
@@ -66,6 +90,7 @@ def load_presets(presets_path: Path) -> dict[str, PromptPreset]:
         out[pid] = PromptPreset(
             preset_id=pid,
             label=str(row.get("label", pid)).strip(),
+            summary=str(row.get("summary", "")).strip(),
             expects_diff=bool(row.get("expects_diff", False)),
             system_prompt=str(row.get("system_prompt", "")).strip(),
             prompt_prefix=str(row.get("prompt_prefix", "")).strip(),
@@ -103,7 +128,7 @@ def find_git_root(path: Path) -> Path | None:
     return None
 
 
-def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 512_000) -> tuple[str, int, int, Path | None]:
+def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -> tuple[str, int, int, Path | None]:
     """Read attached files into a structured context block.
 
     Returns (context_block, file_count, total_chars, detected_repo_root).
@@ -181,11 +206,14 @@ def estimate_preflight_tokens(
     state: dict[str, Any],
     presets: dict[str, PromptPreset],
 ) -> TokenEstimate:
-    """Estimate total input tokens (chars / 4) across prompt, preset, context files, and session history."""
+    """Estimate input tokens with per-source breakdown and compute dynamic pre-flight mitigation."""
     eff_prompt, eff_system, file_count, _ = compose_llm_payload(state, presets)
-    total_chars = len(eff_prompt) + len(eff_system)
+    _, _, file_chars, _ = pack_context_files(str(state.get("context_files", "") or ""))
+    prompt_chars = max(0, (len(eff_prompt) + len(eff_system)) - file_chars)
 
-    if str(state.get("chat_mode", "chat")) == "chat":
+    session_chars = 0
+    chat_mode = str(state.get("chat_mode", "chat"))
+    if chat_mode == "chat":
         sess_raw = str(state.get("session_file", "") or "").strip()
         if sess_raw:
             sess_path = Path(sess_raw).expanduser()
@@ -195,7 +223,7 @@ def estimate_preflight_tokens(
                     if isinstance(loaded, list):
                         for msg in loaded:
                             if isinstance(msg, dict):
-                                total_chars += len(str(msg.get("content", "")))
+                                session_chars += len(str(msg.get("content", "")))
                 except (OSError, json.JSONDecodeError):
                     pass
 
@@ -203,22 +231,121 @@ def estimate_preflight_tokens(
         ctx_size = max(1, int(state.get("ctx_size", 65536)))
     except (TypeError, ValueError):
         ctx_size = 65536
+    try:
+        max_tokens = max(0, int(state.get("max_tokens", 8192)))
+    except (TypeError, ValueError):
+        max_tokens = 8192
 
-    est_tokens = max(0, (total_chars + 3) // 4)
-    pct = (est_tokens / ctx_size) * 100.0
-    if pct >= 95.0:
+    prompt_tokens = max(0, (prompt_chars + 3) // 4)
+    file_tokens = max(0, (file_chars + 3) // 4)
+    session_tokens = max(0, (session_chars + 3) // 4)
+    input_tokens = prompt_tokens + file_tokens + session_tokens
+    needed_total = input_tokens + max_tokens + 2048
+    pct = (input_tokens / ctx_size) * 100.0
+
+    if needed_total > ctx_size or pct >= 95.0:
         status = "OVER"
     elif pct >= 75.0:
         status = "WARN"
     else:
         status = "OK"
+
+    rec_ctx = next_ctx_tier(needed_total) if status == "OVER" else ctx_size
+    cur_gpu = str(state.get("gpu", "L4")).split(",")[0].strip()
+    rec_gpu = "L40S" if (rec_ctx > L4_SAFE_CTX_MAX and cur_gpu == "L4") else None
+
+    preset_id = str(state.get("preset", "general")).strip() or "general"
+    session_bloat_warn = preset_id != "general" and chat_mode == "chat" and session_tokens > 0
+
+    notes: list[str] = []
+    if status == "OVER":
+        src_parts = []
+        if file_tokens:
+            src_parts.append(f"files={_fmt_k(file_tokens)}")
+        if session_tokens:
+            src_parts.append(f"sess={_fmt_k(session_tokens)}")
+        if prompt_tokens:
+            src_parts.append(f"prompt={_fmt_k(prompt_tokens)}")
+        fix_parts = [f"auto-fit ctx->{rec_ctx // 1024}K"]
+        if rec_gpu:
+            fix_parts.append(f"gpu->{rec_gpu}")
+        if session_tokens > 0:
+            fix_parts.append("[o] one-shot")
+            fix_parts.append("[n] new sess")
+        notes.append(f"OVER ({'+'.join(src_parts)}): {' · '.join(fix_parts)}")
+    elif session_bloat_warn:
+        notes.append(
+            f"PRESET '{preset_id}' carries +{_fmt_k(session_tokens)} prior session tok: [o] one-shot (saves credits) · [n] new sess"
+        )
+
     return TokenEstimate(
-        input_tokens=est_tokens,
+        input_tokens=input_tokens,
+        prompt_tokens=prompt_tokens,
+        file_tokens=file_tokens,
+        session_tokens=session_tokens,
+        max_tokens=max_tokens,
         ctx_size=ctx_size,
         pct=pct,
         file_count=file_count,
         status=status,
+        recommended_ctx=rec_ctx,
+        recommended_gpu=rec_gpu,
+        session_bloat_warn=session_bloat_warn,
+        mitigation_summary=" | ".join(notes),
     )
+
+
+def auto_mitigate_llm_state(
+    state: dict[str, Any],
+    presets: dict[str, PromptPreset],
+) -> list[str]:
+    """Dynamically mitigate token/context overages before dispatch (Option 1).
+
+    Mutates state in-place only when required to fit the outgoing prompt and returns
+    human-readable log lines describing every adjustment or credit-saving warning.
+    """
+    est = estimate_preflight_tokens(state, presets)
+    actions: list[str] = []
+
+    if est.status == "OVER":
+        old_ctx = est.ctx_size
+        if est.recommended_ctx > old_ctx:
+            state["ctx_size"] = est.recommended_ctx
+            actions.append(
+                f"[AUTO-FIX] Context Size {old_ctx} -> {est.recommended_ctx} "
+                f"(fits {_fmt_k(est.input_tokens)} in + {_fmt_k(est.max_tokens)} out)"
+            )
+        if est.recommended_gpu:
+            old_gpu = str(state.get("gpu", "L4"))
+            state["gpu"] = est.recommended_gpu
+            actions.append(
+                f"[AUTO-FIX] GPU Tier {old_gpu} -> {est.recommended_gpu} "
+                f"(ctx {est.recommended_ctx} exceeds safe 24GB L4 KV budget)"
+            )
+
+    if est.session_bloat_warn:
+        preset_id = str(state.get("preset", "general"))
+        actions.append(
+            f"[CREDIT-TIP] Preset '{preset_id}' included {_fmt_k(est.session_tokens)} prior session tokens; "
+            "press [o] for one-shot or [n] for a fresh session next run to save credits."
+        )
+
+    return actions
+
+
+def format_compact_cmd_preview(cmd: list[str], extra_env: dict[str, str]) -> str:
+    """Format a compact single-line execution preview showing only the executed script filename."""
+    compact_parts: list[str] = []
+    for k, v in extra_env.items():
+        compact_parts.append(f"{k}={shlex.quote(v)}")
+    for idx, arg in enumerate(cmd):
+        if idx >= 1 and cmd[idx - 1] == "run" and arg.endswith(".py"):
+            compact_parts.append(Path(arg).name)
+        elif arg.startswith("/") and (arg.endswith(".json") or arg.endswith(".txt")):
+            compact_parts.append(Path(arg).name)
+        else:
+            compact_parts.append(shlex.quote(arg))
+    return " ".join(compact_parts).strip()
 
 
 def extract_unified_diff(text: str) -> str:
@@ -227,7 +354,6 @@ def extract_unified_diff(text: str) -> str:
         return ""
     matches = _DIFF_FENCE_RE.findall(text)
     if matches:
-        # Prefer the longest fenced diff block if multiple appear
         best = max(matches, key=len).strip()
         return best + ("\n" if best else "")
     m = _RAW_DIFF_RE.search(text)
@@ -301,7 +427,6 @@ def build_continuation_prompt(saved_md_path: Path | None, *, console_text: str =
     tail_lines: list[str] = []
     if saved_md_path is not None and saved_md_path.expanduser().is_file():
         raw = saved_md_path.expanduser().read_text(encoding="utf-8", errors="replace")
-        # Extract the ## Response section if present
         if "## Response" in raw:
             raw = raw.split("## Response", 1)[1]
             lines = raw.splitlines()[1:]
@@ -332,7 +457,6 @@ def parse_warm_containers(output: str) -> tuple[int, list[str]]:
     for line in output.splitlines():
         if "ta-" not in line:
             continue
-        # Rich table columns separated by │
         cols = [c.strip() for c in line.split("│") if c.strip()]
         if len(cols) >= 3 and cols[0].startswith("ta-"):
             apps.append(cols[2])

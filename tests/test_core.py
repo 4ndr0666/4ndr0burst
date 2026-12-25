@@ -263,5 +263,62 @@ class TestLLMWorkbench(unittest.TestCase):
         self.assertEqual(apps, ["kandinsky-imagesr-2-0"])
         self.assertEqual(parse_warm_containers("No active containers"), (0, []))
 
+
+    def test_auto_mitigate_and_compact_cmd_preview(self) -> None:
+        import json
+        from core.llm_workbench import (
+            auto_mitigate_llm_state,
+            estimate_preflight_tokens,
+            format_compact_cmd_preview,
+            load_presets,
+        )
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        for pid, p in presets.items():
+            self.assertTrue(p.summary, f"preset {pid} missing summary")
+
+        with tempfile.TemporaryDirectory() as td:
+            big_file = Path(td) / "big.js"
+            big_file.write_text("x" * 320_000, encoding="utf-8")  # ~80K tokens
+            sess = Path(td) / "session_001.json"
+            sess.write_text(json.dumps([{"role": "user", "content": "y" * 240_000}]), encoding="utf-8")  # ~60K tokens
+
+            st = {
+                "gpu": "L4",
+                "preset": "review-only",
+                "context_files": str(big_file),
+                "prompt": "",
+                "system": "",
+                "chat_mode": "chat",
+                "session_file": str(sess),
+                "ctx_size": 65536,
+                "max_tokens": 8192,
+            }
+            est = estimate_preflight_tokens(st, presets)
+            self.assertEqual(est.status, "OVER")
+            self.assertTrue(est.session_bloat_warn)
+            self.assertEqual(est.recommended_ctx, 262144)
+            self.assertIsNone(est.recommended_gpu)
+
+            actions = auto_mitigate_llm_state(st, presets)
+            self.assertEqual(st["ctx_size"], 262144)
+            self.assertTrue(any("[AUTO-FIX]" in a for a in actions))
+            self.assertTrue(any("[CREDIT-TIP]" in a for a in actions))
+
+            # >262K tokens on L4 should auto-bump GPU to L40S
+            st_huge = dict(st, ctx_size=65536, gpu="L4")
+            big_file.write_text("x" * 1_100_000, encoding="utf-8")
+            actions_huge = auto_mitigate_llm_state(st_huge, presets)
+            self.assertEqual(st_huge["gpu"], "L40S")
+            self.assertTrue(any("L40S" in a for a in actions_huge))
+
+        preview = format_compact_cmd_preview(
+            ["modal", "run", "/home/git/clone/4ndr0666/4ndr0burst/tabs/llm/modal_qwen4.py", "--session-file", "/home/andro/qwen4/sessions/session_001.json"],
+            {"MODAL_GPU": "L4"},
+        )
+        self.assertIn("modal_qwen4.py", preview)
+        self.assertNotIn("/home/git/clone/4ndr0666", preview)
+        self.assertIn("session_001.json", preview)
+
 if __name__ == "__main__":
     unittest.main()
