@@ -33,7 +33,7 @@ name = "output_dir"
 label = "Output Dir"
 kind = "path"
 flag = "--output-dir"
-default = "~/firered/outputs"
+default = "~/firered/edited"
 help = "Non-overwriting atomic output directory."
 
 [[entries.params]]
@@ -49,17 +49,17 @@ name = "style"
 label = "Style Preset"
 kind = "choice"
 flag = "--style"
-default = "high_detail"
-choices = ["high_detail", "natural", "cinematic", "anime"]
-help = "FireRed style profile."
+default = "none"
+choices = ["none", "anything2real"]
+help = "FireRed style LoRA ('none' or 'anything2real')."
 
 [[entries.params]]
 name = "steps"
 label = "Steps"
 kind = "int"
 flag = "--steps"
-default = 8
-help = "Inference steps (Rapid-AIO runs well at 6-8 steps)."
+default = 4
+help = "Inference steps (Rapid-AIO default is 4; valid 1-50)."
 
 [[entries.params]]
 name = "seed"

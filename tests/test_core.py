@@ -108,6 +108,21 @@ class TestCatalog(unittest.TestCase):
         cmd_once, _ = build_command(qwen, st, materialize_files=False)
         self.assertNotIn("--session-file", cmd_once)
 
+    def test_image_edit_and_upscale_params_match_worker_contracts(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+        firered = by_id["image-edit"].entries[0]
+        fr_params = {p.name: p for p in firered.params}
+        self.assertEqual(fr_params["style"].default, "none")
+        self.assertEqual(fr_params["style"].choices, ("none", "anything2real"))
+        self.assertEqual(fr_params["steps"].default, 4)
+
+        kand = by_id["upscale"].entries[0]
+        kd_params = {p.name: p for p in kand.params}
+        self.assertIn("0-8", kd_params["creativity"].help_text)
+        self.assertTrue(0 <= int(kd_params["creativity"].default) <= 8)
+        self.assertEqual(kd_params["scale"].choices, ("1", "2", "4"))
+
 
 class TestIOHelpers(unittest.TestCase):
     def test_atomic_write_and_numbered_path_no_overwrite(self) -> None:

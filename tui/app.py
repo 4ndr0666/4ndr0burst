@@ -508,7 +508,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 out.append(("class:tab.active", f"{label:<24}\n"))
             else:
                 edge_cls = "class:trace.rail" if (act_cat == "models" and idx < cur_eidx) else "class:tab.cold-edge"
-                edge_glyph = " │ " if (act_cat == "models" and idx < cur_eidx) else "   "
+                edge_glyph = " │ " if len(t.entries) > 1 else "   "
                 out.append((edge_cls, edge_glyph))
                 out.append(("class:tab.inactive", f"{label:<24}\n"))
 
@@ -558,7 +558,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if p.kind in ("editor", "system_editor"):
             s = str(val or "").strip()
             if not s:
-                return "<empty — press [e]/[s] for $EDITOR>"
+                return "<empty — press Space/Enter for $EDITOR>"
             first = s.splitlines()[0]
             preview = first[:44] + ("..." if len(first) > 44 or "\n" in s else "")
             return f'"{preview}" ({len(s)}c)'

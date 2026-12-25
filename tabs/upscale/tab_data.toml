@@ -33,7 +33,7 @@ name = "output_dir"
 label = "Output Dir"
 kind = "path"
 flag = "--output-dir"
-default = "~/kardinsky/outputs"
+default = "~/kardinsky/upscaled"
 help = "Auto-incremented non-overwriting output directory."
 
 [[entries.params]]
@@ -42,8 +42,8 @@ label = "Scale Factor"
 kind = "choice"
 flag = "--scale"
 default = "2"
-choices = ["2", "4"]
-help = "2x or 4x super-resolution."
+choices = ["1", "2", "4"]
+help = "1x, 2x, or 4x super-resolution."
 
 [[entries.params]]
 name = "creativity"
@@ -51,7 +51,7 @@ label = "Creativity"
 kind = "int"
 flag = "--creativity"
 default = 4
-help = "Detail hallucination level (1-10; 4 is balanced)."
+help = "Detail creativity (0-8; 4 is balanced)."
 
 [[entries.params]]
 name = "recursive"
