@@ -15,7 +15,7 @@ from typing import Any
 from core.io_helpers import atomic_write_text
 
 _DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-_RAW_DIFF_RE = re.compile(r"(?m)^(?:diff --git |--- [a-zA-Z0-9_./~-]+)")
+_RAW_DIFF_RE = re.compile(r'(?m)^(?:diff --git |--- (?:"?a/|"?[a-zA-Z0-9_./~-]))')
 CTX_TIERS: tuple[int, ...] = (65536, 131072, 262144, 524288, 1048576)
 L4_SAFE_CTX_MAX: int = 262144
 
@@ -195,7 +195,7 @@ def compose_llm_payload(
     parts: list[str] = []
     if prefix and not user_prompt:
         parts.append(prefix)
-    elif prefix and user_prompt and preset and preset.expects_diff:
+    elif prefix and user_prompt and preset and preset.expects_diff and file_count > 0:
         parts.append(prefix)
         parts.append(f"Additional operator instructions:\n{user_prompt}")
     elif user_prompt:
@@ -429,6 +429,258 @@ def extract_unified_diff(text: str) -> str:
     return ""
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+
+
+def _clean_diff_path(raw: str) -> str:
+    """Normalize a unified-diff --- / +++ path header into a clean relative path."""
+    s = raw.split("\t", 1)[0].strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        try:
+            s = bytes(inner, "utf-8").decode("unicode_escape").encode("latin1").decode("utf-8")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            s = inner
+    if s.startswith(("a/", "b/")):
+        s = s[2:]
+    return s
+
+
+def _resolve_diff_target(rel_path: str, cwd: Path) -> tuple[Path | None, str]:
+    """Resolve a diff path against cwd, falling back to a unique basename match in cwd."""
+    direct = (cwd / rel_path).resolve()
+    if direct.is_file():
+        try:
+            return direct, str(direct.relative_to(cwd.resolve()))
+        except ValueError:
+            return direct, rel_path
+    base = Path(rel_path).name
+    if base:
+        flat = (cwd / base).resolve()
+        if flat.is_file():
+            return flat, base
+    return None, rel_path
+
+
+def _pick_match_index(candidates: list[int], claimed_idx: int) -> int | None:
+    """Return a unique or unambiguously nearest match index; return None if ambiguous."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    ranked = sorted(candidates, key=lambda idx: abs(idx - claimed_idx))
+    d0 = abs(ranked[0] - claimed_idx)
+    d1 = abs(ranked[1] - claimed_idx)
+    if d0 <= 50 and (d1 - d0) >= 15:
+        return ranked[0]
+    return None
+
+
+def _find_hunk_anchor(
+    file_lines: list[str],
+    body: list[tuple[str, str]],
+    claimed_start: int,
+) -> tuple[int, int, list[tuple[str, str]]] | None:
+    """Locate a hunk in file_lines using exact, whitespace-normalized, or outer-context-trimmed matching.
+
+    Returns (start_idx, old_len, rehydrated_body) or None if not found or ambiguous.
+    Never drops '-' or '+' lines; only outer unchanged context lines may be trimmed on fuzz.
+    """
+    claimed_idx = max(0, claimed_start - 1)
+    file_norm = [ln.strip() for ln in file_lines]
+    n_file = len(file_lines)
+
+    def _search_body(
+        sub_body: list[tuple[str, str]],
+        *,
+        require_unique: bool = False,
+    ) -> tuple[int, list[tuple[str, str]]] | None:
+        old_seq = [txt for tag, txt in sub_body if tag in (" ", "-")]
+        m = len(old_seq)
+        if m == 0 or m > n_file:
+            return None
+
+        # Tier 1: Exact match
+        exact_hits = [i for i in range(n_file - m + 1) if file_lines[i : i + m] == old_seq]
+        pos = exact_hits[0] if (require_unique and len(exact_hits) == 1) else (
+            None if require_unique else _pick_match_index(exact_hits, claimed_idx)
+        )
+        if pos is not None:
+            return pos, sub_body
+
+        # Tier 2: Whitespace-normalized match (re-hydrate ' ' and '-' from real file_lines)
+        old_norm = [ln.strip() for ln in old_seq]
+        norm_hits = [i for i in range(n_file - m + 1) if file_norm[i : i + m] == old_norm]
+        pos = norm_hits[0] if (require_unique and len(norm_hits) == 1) else (
+            None if require_unique else _pick_match_index(norm_hits, claimed_idx)
+        )
+        if pos is not None:
+            rehydrated: list[tuple[str, str]] = []
+            cursor = pos
+            for tag, txt in sub_body:
+                if tag in (" ", "-"):
+                    rehydrated.append((tag, file_lines[cursor]))
+                    cursor += 1
+                else:
+                    rehydrated.append((tag, txt))
+            return pos, rehydrated
+        return None
+
+    # Direct match without trimming
+    direct = _search_body(body)
+    if direct is not None:
+        pos, rehydrated = direct
+        old_len = sum(1 for tag, _ in rehydrated if tag in (" ", "-"))
+        return pos, old_len, rehydrated
+
+    # Tier 3: Trim up to 3 outer leading/trailing unchanged context lines (never '-' or '+')
+    max_lead = 0
+    for tag, _ in body:
+        if tag == " ":
+            max_lead += 1
+        else:
+            break
+    max_trail = 0
+    for tag, _ in reversed(body):
+        if tag == " ":
+            max_trail += 1
+        else:
+            break
+
+    max_lead = min(max_lead, 3)
+    max_trail = min(max_trail, 3)
+    trim_pairs = sorted(
+        ((l, t) for l in range(max_lead + 1) for t in range(max_trail + 1) if (l + t) > 0),
+        key=lambda pair: (pair[0] + pair[1], pair[0], pair[1]),
+    )
+    for lead, trail in trim_pairs:
+        end = len(body) - trail if trail else len(body)
+        trimmed = body[lead:end]
+        if not any(tag in (" ", "-") for tag, _ in trimmed):
+            continue
+        has_ctx = any(tag == " " for tag, _ in trimmed)
+        hit = _search_body(trimmed, require_unique=not has_ctx)
+        if hit is not None:
+            pos, core_body = hit
+            core_old_len = sum(1 for tag, _ in core_body if tag in (" ", "-"))
+            # Re-pad with up to 3 real context lines above and below from disk
+            pad_top = min(3, pos)
+            pad_bot = min(3, n_file - (pos + core_old_len))
+            padded: list[tuple[str, str]] = [(" ", file_lines[i]) for i in range(pos - pad_top, pos)]
+            padded.extend(core_body)
+            padded.extend((" ", file_lines[i]) for i in range(pos + core_old_len, pos + core_old_len + pad_bot))
+            new_start = pos - pad_top
+            new_old_len = pad_top + core_old_len + pad_bot
+            return new_start, new_old_len, padded
+
+    return None
+
+
+def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, str]:
+    """Deterministically re-anchor drifted LLM unified-diff hunks against real files on disk.
+
+    Returns (canonical_diff_or_None, reanchored_hunk_count, detail_message).
+    Fails closed (returns None) if any hunk cannot be matched unambiguously or overlaps.
+    """
+    lines = diff_text.splitlines()
+    out_blocks: list[str] = []
+    reanchored_total = 0
+    idx = 0
+    n = len(lines)
+    parsed_any_file = False
+
+    while idx < n:
+        line = lines[idx]
+        if line.startswith("diff --git "):
+            idx += 1
+            continue
+        if not line.startswith("--- "):
+            idx += 1
+            continue
+        if idx + 1 >= n or not lines[idx + 1].startswith("+++ "):
+            idx += 1
+            continue
+
+        old_raw = line[4:]
+        new_raw = lines[idx + 1][4:]
+        idx += 2
+        parsed_any_file = True
+
+        # Collect raw hunks for this file
+        hunks: list[tuple[int, str, list[tuple[str, str]]]] = []
+        while idx < n and not lines[idx].startswith(("diff --git ", "--- ")):
+            hm = _HUNK_HEADER_RE.match(lines[idx])
+            if not hm:
+                idx += 1
+                continue
+            claimed_old_start = int(hm.group(1))
+            header_tail = hm.group(5) or ""
+            idx += 1
+            body: list[tuple[str, str]] = []
+            while idx < n and not lines[idx].startswith(("diff --git ", "--- ", "@@ ")):
+                hline = lines[idx]
+                if hline.startswith("\ No newline at end of file"):
+                    idx += 1
+                    continue
+                if hline == "":
+                    body.append((" ", ""))
+                elif hline[0] in (" ", "-", "+"):
+                    body.append((hline[0], hline[1:]))
+                else:
+                    # Non-diff commentary line after hunk; stop this hunk
+                    break
+                idx += 1
+            if body:
+                hunks.append((claimed_old_start, header_tail, body))
+
+        old_clean = _clean_diff_path(old_raw)
+        new_clean = _clean_diff_path(new_raw)
+        if old_clean == "/dev/null" or new_clean == "/dev/null":
+            return None, 0, "New/deleted file diff cannot be auto-reanchored."
+
+        target_path, rel_label = _resolve_diff_target(new_clean or old_clean, cwd)
+        if target_path is None:
+            return None, 0, f"Target file not found under {cwd}: {new_clean or old_clean}"
+
+        file_lines = target_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        anchored: list[tuple[int, int, str, list[tuple[str, str]]]] = []
+        for h_num, (claimed_start, header_tail, body) in enumerate(hunks, start=1):
+            anchor = _find_hunk_anchor(file_lines, body, claimed_start)
+            if anchor is None:
+                return (
+                    None,
+                    0,
+                    f"Hunk #{h_num} (claimed L{claimed_start}) in {rel_label}: target lines not found or ambiguous",
+                )
+            start_idx, old_len, rehydrated_body = anchor
+            anchored.append((start_idx, old_len, header_tail, rehydrated_body))
+            reanchored_total += 1
+
+        if not anchored:
+            return None, 0, f"No valid hunks parsed for {rel_label}"
+
+        anchored.sort(key=lambda item: item[0])
+        for prev, nxt in zip(anchored, anchored[1:]):
+            if prev[0] + prev[1] > nxt[0]:
+                return None, 0, f"Overlapping re-anchored hunks in {rel_label} near L{nxt[0] + 1}"
+
+        block_lines = [f"--- a/{rel_label}", f"+++ b/{rel_label}"]
+        running_delta = 0
+        for start_idx, old_len, header_tail, rehydrated_body in anchored:
+            new_len = sum(1 for tag, _ in rehydrated_body if tag in (" ", "+"))
+            old_start_1 = start_idx + 1
+            new_start_1 = old_start_1 + running_delta
+            block_lines.append(f"@@ -{old_start_1},{old_len} +{new_start_1},{new_len} @@{header_tail}")
+            for tag, txt in rehydrated_body:
+                block_lines.append(f"{tag}{txt}")
+            running_delta += new_len - old_len
+        out_blocks.append("\n".join(block_lines))
+
+    if not parsed_any_file or not out_blocks:
+        return None, 0, "No unified diff file headers found."
+    return "\n".join(out_blocks) + "\n", reanchored_total, f"re-anchored {reanchored_total} hunk(s)"
+
+
 def verify_and_save_patch(
     saved_md_path: Path,
     *,
@@ -468,7 +720,42 @@ def verify_and_save_patch(
         return PatchCheckResult(True, patch_path, cwd, apply_cmd, "git apply --check --recount PASS")
 
     err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip().splitlines()[0]
-    return PatchCheckResult(False, patch_path, cwd, apply_cmd, f"git apply --check failed: {err}")
+    reanchored_diff, hunk_count, reanchor_note = reanchor_unified_diff(diff_text, cwd)
+    if reanchored_diff is not None:
+        raw_backup = md_file.with_suffix(".raw.patch")
+        atomic_write_text(raw_backup, diff_text)
+        atomic_write_text(patch_path, reanchored_diff)
+        try:
+            proc2 = subprocess.run(
+                [git_bin, "-C", str(cwd), "apply", "--check", "--recount", "--ignore-whitespace", str(patch_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return PatchCheckResult(False, patch_path, cwd, apply_cmd, "git apply --check timed out after 30s.")
+        if proc2.returncode == 0:
+            return PatchCheckResult(
+                True,
+                patch_path,
+                cwd,
+                apply_cmd,
+                f"git apply --check PASS (auto-reanchored {hunk_count} hunk(s))",
+            )
+        # Restore original raw patch if re-anchored version still failed git apply
+        atomic_write_text(patch_path, diff_text)
+        err2 = (proc2.stderr or proc2.stdout or f"rc={proc2.returncode}").strip().splitlines()[0]
+        return PatchCheckResult(False, patch_path, cwd, apply_cmd, f"git apply --check failed: {err2}")
+
+    return PatchCheckResult(
+        False,
+        patch_path,
+        cwd,
+        apply_cmd,
+        f"git apply --check failed: {err} ({reanchor_note})",
+    )
 
 
 def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:

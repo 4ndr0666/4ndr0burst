@@ -586,5 +586,111 @@ class TestCrossLayerContracts(unittest.TestCase):
             self.assertIn("new chat", est.mitigation_summary)
 
 
+    def test_reanchor_drifted_llm_diff_and_fail_closed_guards(self) -> None:
+        from core.llm_workbench import (
+            apply_verified_patch,
+            reanchor_unified_diff,
+            verify_and_save_patch,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            plain_dir = Path(td) / "inputs"
+            plain_dir.mkdir()
+            js_file = plain_dir / "4ndr0tools - LinkMasterΨ.user.js"
+
+            # Build a 460-line file with a real function around L435
+            lines = [f"// filler line {i}" for i in range(1, 431)]
+            lines.extend([
+                "function parseTargetUrl(rawUrl) {",
+                "    const trimmed = rawUrl.trim();",
+                "    if (!trimmed) return null;",
+                "    return trimmed.replace('http://', 'https://');",
+                "}",
+            ])
+            lines.extend([f"// tail filler {i}" for i in range(436, 461)])
+            js_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            # 1. LLM guesses L409 (off by 22 lines), drifts 1 outer context line, omits subdir, uses octal Unicode
+            drifted_md = plain_dir / "out_drifted.md"
+            drifted_md.write_text(
+                "```diff\n"
+                '--- "a/inputs/4ndr0tools - LinkMaster\\316\\250.user.js"\n'
+                '+++ "b/inputs/4ndr0tools - LinkMaster\\316\\250.user.js"\n'
+                "@@ -409,5 +409,5 @@\n"
+                " // hallucinated outer context line\n"
+                "   const trimmed = rawUrl.trim();\n"
+                "-  if (!trimmed) return null;\n"
+                "+    if (!trimmed || trimmed.length > 2048) return null;\n"
+                "   return trimmed.replace('http://', 'https://');\n"
+                " // another drifted outer line\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            pcheck = verify_and_save_patch(drifted_md, repo_root=plain_dir)
+            self.assertTrue(pcheck.ok, pcheck.detail)
+            self.assertIn("auto-reanchored 1 hunk(s)", pcheck.detail)
+            self.assertTrue(drifted_md.with_suffix(".raw.patch").is_file())
+            applied, amsg = apply_verified_patch(pcheck)
+            self.assertTrue(applied, amsg)
+            self.assertIn("trimmed.length > 2048", js_file.read_text(encoding="utf-8"))
+
+            # 2. Genuinely hallucinated target lines must FAIL CLOSED with exact hunk diagnostic
+            bad_md = plain_dir / "out_bad.md"
+            bad_md.write_text(
+                "```diff\n"
+                "--- a/4ndr0tools - LinkMasterΨ.user.js\n"
+                "+++ b/4ndr0tools - LinkMasterΨ.user.js\n"
+                "@@ -409,3 +409,3 @@\n"
+                " const totallyNonexistent = true;\n"
+                "-doesNotExistAnywhere();\n"
+                "+fixedCall();\n"
+                " return false;\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            bad_check = verify_and_save_patch(bad_md, repo_root=plain_dir)
+            self.assertFalse(bad_check.ok)
+            self.assertIn("Hunk #1 (claimed L409)", bad_check.detail)
+
+            # 3. Ambiguous duplicate occurrences equidistant from claimed line must FAIL CLOSED
+            dup_file = plain_dir / "dup.js"
+            dup_file.write_text(
+                "const a = 1;\n"
+                + ("// sep\n" * 100)
+                + "const x = 1;\n"
+                + ("// sep\n" * 100)
+                + "const x = 1;\n",
+                encoding="utf-8",
+            )
+            ambig_diff = (
+                "--- a/dup.js\n"
+                "+++ b/dup.js\n"
+                "@@ -151,1 +151,1 @@\n"
+                "-const x = 1;\n"
+                "+const x = 2;\n"
+            )
+            re_out, _, note = reanchor_unified_diff(ambig_diff, plain_dir)
+            self.assertIsNone(re_out)
+            self.assertIn("not found or ambiguous", note)
+
+
+    def test_chat_turn2_reply_composition_and_console_tags(self) -> None:
+        from core.llm_workbench import compose_llm_payload, load_presets
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        st_turn2 = {
+            "preset": "refactor-diff",
+            "context_files": "",
+            "prompt": "Now also check error handling in parseTargetUrl.",
+            "system": "",
+            "chat_mode": "chat",
+        }
+        eff_prompt, _, fcount, _ = compose_llm_payload(st_turn2, presets)
+        self.assertEqual(fcount, 0)
+        self.assertEqual(eff_prompt, "Now also check error handling in parseTargetUrl.")
+        self.assertEqual(classify_console_line("[CHAT] Turn saved to session_001.json."), "class:console.ok")
+        self.assertEqual(classify_console_line("[REPLY] Draft ready (42 chars) — press [r] to send."), "class:console.ok")
+
+
 if __name__ == "__main__":
     unittest.main()

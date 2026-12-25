@@ -74,7 +74,7 @@ def classify_console_line(line: str) -> str:
     if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CREDIT-TIP]", "[PRESET]", "[CANCEL]", "[TIMEOUT]")):
         return "class:console.warn"
     if (
-        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "Saved ", "--- DONE [OK]"))
+        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "[CHAT]", "[REPLY]", "Saved ", "--- DONE [OK]"))
         or _OK_FILE_RE.match(stripped)
         or (stripped.startswith("Finished:") and "saved" in stripped.lower())
     ):
@@ -370,6 +370,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     last_yank_note: str = ""
     last_patch_result: PatchCheckResult | None = None
     bloat_confirmed_sig: tuple[str, str, str, int] | None = None
+    active_chat_session: str = ""
     auto_verify_cmd_val: str = ""
     warm_containers_count: int | None = None
     active_task: asyncio.Task[None] | None = None
@@ -503,8 +504,10 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if saved_path:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
         elif not last_yank_note:
-            cont_part = " · [C] cont" if e.tab_id == "llm" else ""
-            parts.append(("class:param.key", f"[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim{cont_part} · [Esc] back"))
+            if e.tab_id == "llm":
+                parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] reply · [O] transcript · [r] send · [C] cont · [Esc] back"))
+            else:
+                parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [O] nvim · [Esc] back"))
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
@@ -582,7 +585,12 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
             out.append(("class:param.key", "\n // PRESET USAGE\n"))
             est = estimate_preflight_tokens(st, llm_presets)
-            if est.session_bloat_warn:
+            is_live_chat_reply = (
+                est.file_count == 0
+                and bool(active_chat_session)
+                and str(st.get("session_file", "")) == active_chat_session
+            )
+            if est.session_bloat_warn and not is_live_chat_reply:
                 out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
             for k_tok, k_desc in (
                 ("[n]", " new chat session"),
@@ -707,11 +715,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 ("class:footer.key", " Esc"), ("class:footer", " cancel "),
             ]
         if is_console_active_now():
+            if current_entry().tab_id == "llm":
+                return [
+                    ("class:footer.key", " ↑/↓/gg/G"), ("class:footer", " scroll "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " v/V"), ("class:footer", " visual "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " y"), ("class:footer", " yank "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " e"), ("class:footer", " reply "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " O"), ("class:footer", " transcript "), ("class:footer.sep", "│"),
+                    ("class:footer.key.primary", " r"), ("class:footer", " SEND "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " Esc"), ("class:footer", " back "), ("class:footer.sep", "│"),
+                    ("class:footer.key", " z"), ("class:footer", " zoom "),
+                ]
             return [
                 ("class:footer.key", " ↑/↓/gg/G"), ("class:footer", " scroll "), ("class:footer.sep", "│"),
                 ("class:footer.key", " v/V"), ("class:footer", " visual "), ("class:footer.sep", "│"),
                 ("class:footer.key", " y"), ("class:footer", " yank "), ("class:footer.sep", "│"),
-                ("class:footer.key", " e"), ("class:footer", " nvim "), ("class:footer.sep", "│"),
+                ("class:footer.key", " O"), ("class:footer", " nvim "), ("class:footer.sep", "│"),
                 ("class:footer.key", " Esc"), ("class:footer", " back "), ("class:footer.sep", "│"),
                 ("class:footer.key", " z"), ("class:footer", " zoom "),
             ]
@@ -1002,7 +1021,10 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     atomic_write_text(Path(param.persist_path), st[param.name] + ("\n" if st[param.name] else ""))
                     append_console(f"[SYS] Saved system prompt -> {param.persist_path} ({len(st[param.name])} chars)")
                 else:
-                    append_console(f"[EDITOR] Updated {param.label} ({len(st[param.name])} chars)")
+                    if current_entry().tab_id == "llm" and param.name == "prompt" and st[param.name]:
+                        append_console(f"[REPLY] Draft ready ({len(st[param.name])} chars) — press [r] to send.")
+                    else:
+                        append_console(f"[EDITOR] Updated {param.label} ({len(st[param.name])} chars)")
 
         run_in_terminal(_do_edit)
 
@@ -1166,9 +1188,18 @@ def run_tui(tabs: list[TabSpec]) -> int:
             snapshot = console_area.buffer.text
             run_in_terminal(lambda: open_text_in_editor_scratch(snapshot, suffix=".md"))
 
+    @kb.add("O", filter=not_editing & is_console_focused)
+    def _open_transcript_in_nvim(event: Any) -> None:
+        _open_console_in_nvim()
+
     @kb.add("e", filter=not_editing)
     def _quick_editor(event: Any) -> None:
         if is_console_active_now():
+            if current_entry().tab_id == "llm":
+                for p in current_entry().params:
+                    if p.kind == "editor":
+                        _open_editor_for(p)
+                        return
             _open_console_in_nvim()
             return
         sel = current_param()
@@ -1260,7 +1291,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             append_console("[INFO] No extracted .patch available to apply yet.")
             return
         if not last_patch_result.ok:
-            append_console(f"[PATCH WARN] Last patch failed dry-run ({last_patch_result.detail}). Press [e] to inspect.")
+            append_console(f"[PATCH WARN] Last patch failed dry-run ({last_patch_result.detail}). Saved at {last_patch_result.patch_path}")
             return
         st = current_state()
         verify_cmd = str(st.get("verify_cmd", "") or "").strip()
@@ -1411,7 +1442,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
                         else:
                             append_console(f"[PATCH WARN] {pcheck.detail}")
                             if pcheck.patch_path:
-                                append_console(f"[PATCH WARN] Saved raw patch -> {pcheck.patch_path} (press [e] to inspect)")
+                                append_console(f"[PATCH WARN] Saved raw patch -> {pcheck.patch_path}")
+                if res.returncode == 0 and entry.tab_id == "llm" and str(st.get("chat_mode", "chat")) == "chat":
+                    nonlocal active_chat_session
+                    active_chat_session = str(st.get("session_file", "") or "")
+                    had_ctx_files = bool(str(st.get("context_files", "") or "").strip())
+                    st["prompt"] = ""
+                    st["context_files"] = ""
+                    sess_label = Path(active_chat_session).name if active_chat_session else "session"
+                    ctx_note = " (context file ingested; cleared to avoid duplicate prefill)" if had_ctx_files else ""
+                    append_console(f"[CHAT] Turn saved to {sess_label}{ctx_note}. Press [e] to reply, then [r] to send.")
                 append_console(f"--- DONE [{tag}] {res.elapsed_s:.1f}s{cost_note} ---")
                 op_stage = tag
             except Exception as exc:
