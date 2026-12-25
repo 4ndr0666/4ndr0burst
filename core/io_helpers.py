@@ -160,7 +160,6 @@ def pick_path_with_fzf(
         if lister.stdout is not None:
             lister.stdout.close()
         out, _ = picker.communicate()
-        lister.wait()
         selected = (out or "").strip()
         if picker.returncode == 0 and selected:
             return True, selected
@@ -168,6 +167,11 @@ def pick_path_with_fzf(
     finally:
         if lister.poll() is None:
             lister.terminate()
+            try:
+                lister.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                lister.kill()
+                lister.wait(timeout=1)
 
 def pick_paths_with_fzf(
     current_value: str = "",
@@ -202,7 +206,6 @@ def pick_paths_with_fzf(
         if lister.stdout is not None:
             lister.stdout.close()
         out, _ = picker.communicate()
-        lister.wait()
         lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
         if picker.returncode == 0 and lines:
             return True, ", ".join(lines)
@@ -210,6 +213,11 @@ def pick_paths_with_fzf(
     finally:
         if lister.poll() is None:
             lister.terminate()
+            try:
+                lister.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                lister.kill()
+                lister.wait(timeout=1)
 
 
 def write_transport_file(text: str, *, tag: str = "prompt") -> Path:

@@ -320,5 +320,75 @@ class TestLLMWorkbench(unittest.TestCase):
         self.assertNotIn("/home/git/clone/4ndr0666", preview)
         self.assertIn("session_001.json", preview)
 
+    def test_validate_llm_dispatch_inputs_and_timeout_guards(self) -> None:
+        import subprocess
+        import textwrap
+        from unittest import mock
+        from core.llm_workbench import (
+            PatchCheckResult,
+            apply_verified_patch,
+            load_presets,
+            validate_llm_dispatch_inputs,
+            verify_and_save_patch,
+        )
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+
+        # 1. Task presets block empty prompt + empty context_files
+        for pid in ("audit-diff", "review-only", "refactor-diff", "pr-summary"):
+            ok, msg = validate_llm_dispatch_inputs({"preset": pid, "prompt": "", "context_files": ""}, presets)
+            self.assertFalse(ok)
+            self.assertIn("[WARN]", msg)
+            self.assertIn("[p]", msg)
+
+        # 2. General also blocks completely empty dispatch
+        ok_gen, msg_gen = validate_llm_dispatch_inputs({"preset": "general", "prompt": "   ", "context_files": ""}, presets)
+        self.assertFalse(ok_gen)
+        self.assertIn("[WARN]", msg_gen)
+
+        # 3. Missing attached context file is rejected explicitly (Zero Silent Drops)
+        ok_miss, msg_miss = validate_llm_dispatch_inputs(
+            {"preset": "audit-diff", "prompt": "check", "context_files": "/tmp/definitely_missing_4ndr0_file.py"},
+            presets,
+        )
+        self.assertFalse(ok_miss)
+        self.assertIn("not found", msg_miss)
+
+        # 4. Valid file or valid prompt passes
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "ok.py"
+            f.write_text("print(1)\n", encoding="utf-8")
+            ok_file, msg_file = validate_llm_dispatch_inputs(
+                {"preset": "audit-diff", "prompt": "", "context_files": str(f)},
+                presets,
+            )
+            self.assertTrue(ok_file, msg_file)
+
+            ok_prompt, msg_prompt = validate_llm_dispatch_inputs(
+                {"preset": "vlm-prompt", "prompt": "cyberpunk rain", "context_files": ""},
+                presets,
+            )
+            self.assertTrue(ok_prompt, msg_prompt)
+
+            # 5. git apply --check / apply timeouts fail closed cleanly
+            md = Path(td) / "out.md"
+            md.write_text("```diff\n--- a/ok.py\n+++ b/ok.py\n@@ -1 +1 @@\n-print(1)\n+print(2)\n```\n", encoding="utf-8")
+            with mock.patch("core.llm_workbench.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 30)):
+                res = verify_and_save_patch(md, repo_root=Path(td))
+                self.assertFalse(res.ok)
+                self.assertIn("timed out", res.detail)
+
+                applied, amsg = apply_verified_patch(
+                    PatchCheckResult(True, res.patch_path, Path(td), "git apply", "ok")
+                )
+                self.assertFalse(applied)
+                self.assertIn("timed out", amsg)
+
+        # 6. Preset summaries wrap cleanly in 23-col left rail without orphan '-u' line
+        for pid in ("audit-diff", "refactor-diff"):
+            lines = textwrap.wrap(presets[pid].summary, width=23)
+            self.assertFalse(any(ln.strip().startswith("-u") for ln in lines), f"orphan -u in {pid}: {lines}")
+
+
 if __name__ == "__main__":
     unittest.main()

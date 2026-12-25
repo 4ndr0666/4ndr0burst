@@ -12,7 +12,7 @@ prompt_prefix = ""
 [[presets]]
 id = "audit-diff"
 label = "Audit + Unified Diff"
-summary = "Security/bug audit + single fenced git diff -u (auto-extracted & dry-run verified)."
+summary = "Security/bug audit + fenced unified diff (auto-extracted & dry-run verified)."
 expects_diff = true
 system_prompt = """
 You are a senior systems and security auditor.
@@ -38,7 +38,7 @@ prompt_prefix = "Review the attached file(s) and list concrete defects ranked by
 [[presets]]
 id = "refactor-diff"
 label = "Refactor (Unified Diff)"
-summary = "Surgical refactor returning only a minimal unified git diff -u (auto-verified)."
+summary = "Surgical refactor returning only a minimal unified diff (auto-verified)."
 expects_diff = true
 system_prompt = """
 You are a Suckless-aligned systems engineer. Refactor only what is requested while preserving all public interfaces and behavior.

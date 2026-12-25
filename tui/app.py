@@ -11,7 +11,9 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import signal
 import shlex
 import shutil
 import textwrap
@@ -49,6 +51,7 @@ from core.llm_workbench import (
     format_compact_cmd_preview,
     load_presets,
     parse_warm_containers,
+    validate_llm_dispatch_inputs,
     verify_and_save_patch,
 )
 from core.runner import AsyncProcessRunner
@@ -1108,15 +1111,31 @@ def run_tui(tabs: list[TabSpec]) -> int:
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
+                        start_new_session=True,
                     )
-                    out_bytes, _ = await proc.communicate()
-                    for ln in out_bytes.decode("utf-8", errors="replace").splitlines():
-                        if ln.strip():
-                            append_console(ln)
-                    if proc.returncode == 0:
-                        append_console(f"[VERIFY PASS] {verify_cmd}")
-                    else:
-                        append_console(f"[VERIFY FAIL] rc={proc.returncode}: {verify_cmd}")
+                    try:
+                        out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+                        for ln in out_bytes.decode("utf-8", errors="replace").splitlines():
+                            if ln.strip():
+                                append_console(ln)
+                        if proc.returncode == 0:
+                            append_console(f"[VERIFY PASS] {verify_cmd}")
+                        else:
+                            append_console(f"[VERIFY FAIL] rc={proc.returncode}: {verify_cmd}")
+                    except asyncio.TimeoutError:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=3.0)
+                        except asyncio.TimeoutError:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError):
+                                proc.kill()
+                            await proc.wait()
+                        append_console(f"[VERIFY FAIL] Timed out after 120s: {verify_cmd}")
             else:
                 append_console(f"[ERROR] {msg}")
             app.invalidate()
@@ -1133,6 +1152,11 @@ def run_tui(tabs: list[TabSpec]) -> int:
         entry = current_entry()
         st = current_state()
         if entry.tab_id == "llm":
+            ok_inputs, guard_msg = validate_llm_dispatch_inputs(st, llm_presets)
+            if not ok_inputs:
+                append_console(guard_msg)
+                event.app.invalidate()
+                return
             for note in auto_mitigate_llm_state(st, llm_presets):
                 append_console(note)
         argv, extra_env = build_command(entry, st, materialize_files=True)
@@ -1246,6 +1270,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if not modal_bin:
             return
         while True:
+            proc: asyncio.subprocess.Process | None = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     modal_bin,
@@ -1261,6 +1286,18 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     if cnt != warm_containers_count:
                         warm_containers_count = cnt
                         app.invalidate()
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    proc.terminate()
+                raise
+            except (asyncio.TimeoutError, OSError):
+                if proc is not None and proc.returncode is None:
+                    proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        await proc.wait()
             except Exception:
                 pass
             await asyncio.sleep(30.0)

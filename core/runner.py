@@ -86,6 +86,10 @@ class AsyncProcessRunner:
                 pass
             except PermissionError:
                 proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
         return True
 
     async def run(

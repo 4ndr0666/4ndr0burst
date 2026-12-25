@@ -201,6 +201,34 @@ def compose_llm_payload(
     eff_prompt = "\n\n".join(parts).strip()
     return eff_prompt, eff_system, file_count, repo_root
 
+def validate_llm_dispatch_inputs(
+    state: dict[str, Any],
+    presets: dict[str, PromptPreset],
+) -> tuple[bool, str]:
+    """Fail-closed pre-flight check blocking empty or broken-file LLM dispatches before Modal cold starts."""
+    preset_id = str(state.get("preset", "general")).strip() or "general"
+    user_prompt = str(state.get("prompt", "") or "").strip()
+    raw_paths = str(state.get("context_files", "") or "").strip()
+    parsed_paths = parse_context_paths(raw_paths)
+
+    if parsed_paths:
+        missing = [str(p) for p in parsed_paths if not p.is_file()]
+        if missing:
+            preview = ", ".join(Path(m).name for m in missing[:3])
+            suffix = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
+            return False, f"[WARN] Context file(s) not found: {preview}{suffix}. Re-pick with [p]."
+
+    has_files = bool(parsed_paths)
+    if not user_prompt and not has_files:
+        if preset_id != "general":
+            return (
+                False,
+                f"[WARN] Preset '{preset_id}' needs input: attach Context Files ([p]) or compose a User Prompt ([e]) first.",
+            )
+        return False, "[WARN] Compose a User Prompt ([e]) or attach Context Files ([p]) before running."
+
+    return True, ""
+
 
 def estimate_preflight_tokens(
     state: dict[str, Any],
@@ -387,13 +415,17 @@ def verify_and_save_patch(
     if not git_bin:
         return PatchCheckResult(False, patch_path, cwd, apply_cmd, "git not found on PATH; patch saved unverified.")
 
-    proc = subprocess.run(
-        [git_bin, "-C", str(cwd), "apply", "--check", "--recount", "--ignore-whitespace", str(patch_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", str(cwd), "apply", "--check", "--recount", "--ignore-whitespace", str(patch_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return PatchCheckResult(False, patch_path, cwd, apply_cmd, "git apply --check timed out after 30s.")
     if proc.returncode == 0:
         return PatchCheckResult(True, patch_path, cwd, apply_cmd, "git apply --check --recount PASS")
 
@@ -409,13 +441,17 @@ def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:
     if not git_bin:
         return False, "git binary not found on PATH."
     cwd = patch_result.repo_root or Path.cwd()
-    proc = subprocess.run(
-        [git_bin, "-C", str(cwd), "apply", "--recount", "--ignore-whitespace", str(patch_result.patch_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", str(cwd), "apply", "--recount", "--ignore-whitespace", str(patch_result.patch_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "git apply timed out after 30s."
     if proc.returncode == 0:
         return True, f"Applied {patch_result.patch_path.name} in {cwd}"
     err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
