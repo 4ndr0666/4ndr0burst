@@ -49,6 +49,7 @@ from core.llm_workbench import (
     compose_llm_payload,
     estimate_preflight_tokens,
     format_compact_cmd_preview,
+    infer_verify_command,
     load_presets,
     parse_warm_containers,
     validate_llm_dispatch_inputs,
@@ -368,6 +369,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
     last_saved_dir: str = ""
     last_yank_note: str = ""
     last_patch_result: PatchCheckResult | None = None
+    bloat_confirmed_sig: tuple[str, str, str, int] | None = None
+    auto_verify_cmd_val: str = ""
     warm_containers_count: int | None = None
     active_task: asyncio.Task[None] | None = None
     timer_task: asyncio.Task[None] | None = None
@@ -1059,8 +1062,17 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     prompt_label=param.label.upper(),
                 )
             if picked:
+                nonlocal auto_verify_cmd_val
                 st[param.name] = selected
                 append_console(f"[PATH] {param.label} -> {selected}")
+                if param.name == "context_files":
+                    cur_vc = str(st.get("verify_cmd", "") or "").strip()
+                    if not cur_vc or cur_vc == auto_verify_cmd_val:
+                        inferred = infer_verify_command(selected)
+                        if inferred:
+                            st["verify_cmd"] = inferred
+                            auto_verify_cmd_val = inferred
+                            append_console(f"[VERIFY] Auto-set Verify Cmd -> {inferred}")
             editing_param = None
 
         run_in_terminal(_do_pick)
@@ -1124,7 +1136,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 except ValueError:
                     append_console(f"[WARN] Invalid float for {editing_param.label}: {raw!r}")
             else:
+                nonlocal auto_verify_cmd_val
                 st[editing_param.name] = raw
+                if editing_param.name == "context_files":
+                    cur_vc = str(st.get("verify_cmd", "") or "").strip()
+                    if not cur_vc or cur_vc == auto_verify_cmd_val:
+                        inferred = infer_verify_command(raw)
+                        if inferred:
+                            st["verify_cmd"] = inferred
+                            auto_verify_cmd_val = inferred
+                            append_console(f"[VERIFY] Auto-set Verify Cmd -> {inferred}")
             editing_param = None
         _set_console_focus(event.app, False)
 
@@ -1190,6 +1211,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("o", filter=not_editing)
     def _toggle_oneshot(event: Any) -> None:
+        nonlocal bloat_confirmed_sig
+        bloat_confirmed_sig = None
         st = current_state()
         if "chat_mode" not in st:
             append_console("[INFO] Active model has no chat/one-shot mode toggle.")
@@ -1199,6 +1222,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("n", filter=not_editing)
     def _new_session(event: Any) -> None:
+        nonlocal bloat_confirmed_sig
+        bloat_confirmed_sig = None
         st = current_state()
         for p in current_entry().params:
             if p.kind == "session" and p.persist_path:
@@ -1239,6 +1264,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
             return
         st = current_state()
         verify_cmd = str(st.get("verify_cmd", "") or "").strip()
+        if not verify_cmd:
+            verify_cmd = infer_verify_command(str(st.get("context_files", "") or ""))
         app = event.app
 
         async def _do_apply() -> None:
@@ -1300,6 +1327,29 @@ def run_tui(tabs: list[TabSpec]) -> int:
             event.app.invalidate()
             return
         if entry.tab_id == "llm":
+            nonlocal bloat_confirmed_sig
+            est = estimate_preflight_tokens(st, llm_presets)
+            if est.session_bloat_warn:
+                sig = (
+                    str(st.get("preset", "general")),
+                    str(st.get("chat_mode", "chat")),
+                    str(st.get("session_file", "")),
+                    est.session_tokens,
+                )
+                if bloat_confirmed_sig != sig:
+                    bloat_confirmed_sig = sig
+                    ctx_note = (
+                        f" (forces {est.recommended_ctx // 1024}K ctx instead of {est.recommended_ctx_without_session // 1024}K)"
+                        if est.recommended_ctx > est.recommended_ctx_without_session
+                        else ""
+                    )
+                    append_console(
+                        f"[WARN] Stale session wastes +{est.session_tokens / 1000:.1f}K prefill tokens{ctx_note}. "
+                        "Press [o] for one-shot or [n] for new chat to save credits — or press [r] again to run with prior history."
+                    )
+                    event.app.invalidate()
+                    return
+            bloat_confirmed_sig = None
             for note in auto_mitigate_llm_state(st, llm_presets):
                 append_console(note)
         argv, extra_env = build_command(entry, st, materialize_files=True)

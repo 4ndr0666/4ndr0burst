@@ -505,5 +505,86 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertFalse(validate_numeric_param("seed", -2)[0])
 
 
+    def test_auto_verify_cmd_non_git_unicode_patch_and_bloat_delta(self) -> None:
+        import json
+        from core.llm_workbench import (
+            apply_verified_patch,
+            compose_llm_payload,
+            estimate_preflight_tokens,
+            infer_verify_command,
+            load_presets,
+            verify_and_save_patch,
+        )
+
+        # 1. Non-git directory with spaces + Unicode Ψ filename (real-world ~/qwen4/inputs case)
+        with tempfile.TemporaryDirectory() as td:
+            plain_dir = Path(td) / "inputs"
+            plain_dir.mkdir()
+            js_file = plain_dir / "4ndr0tools - LinkMasterΨ.user.js"
+            js_file.write_text("const a = 1;\nconst b = 2;\nconst c = 3;\n", encoding="utf-8")
+
+            # Auto-inferred Verify Cmd must quote spaces properly
+            vcmd = infer_verify_command(str(js_file))
+            self.assertIn("node --check", vcmd)
+            self.assertIn("4ndr0tools - LinkMasterΨ.user.js", vcmd)
+
+            presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+            st = {
+                "preset": "refactor-diff",
+                "context_files": str(js_file),
+                "prompt": "Fix b",
+                "system": "",
+                "chat_mode": "one-shot",
+                "ctx_size": 65536,
+            }
+            eff_prompt, _, fcount, base_dir = compose_llm_payload(st, presets)
+            self.assertEqual(fcount, 1)
+            self.assertEqual(base_dir, plain_dir.resolve())
+            self.assertIn("=== FILE: 4ndr0tools - LinkMasterΨ.user.js ===", eff_prompt)
+
+            md = plain_dir / "out_001.md"
+            md.write_text(
+                "```diff\n"
+                "--- a/4ndr0tools - LinkMasterΨ.user.js\n"
+                "+++ b/4ndr0tools - LinkMasterΨ.user.js\n"
+                "@@ -1,3 +1,3 @@\n"
+                " const a = 1;\n"
+                "-const b = 2;\n"
+                "+const b = 42;\n"
+                " const c = 3;\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            pcheck = verify_and_save_patch(md, repo_root=base_dir)
+            self.assertTrue(pcheck.ok, pcheck.detail)
+            applied, amsg = apply_verified_patch(pcheck)
+            self.assertTrue(applied, amsg)
+            self.assertIn("const b = 42;", js_file.read_text(encoding="utf-8"))
+
+            # 2. Session-bloat plain-English warning + exact ctx delta (256K vs 128K)
+            big_js = plain_dir / "big.js"
+            big_js.write_text("x" * 320_000, encoding="utf-8")  # ~80K tok
+            sess = plain_dir / "session_001.json"
+            sess.write_text(json.dumps([{"role": "user", "content": "y" * 240_000}]), encoding="utf-8")  # ~60K tok
+            st_bloat = {
+                "gpu": "L4",
+                "preset": "refactor-diff",
+                "context_files": str(big_js),
+                "prompt": "refactor",
+                "system": "",
+                "chat_mode": "chat",
+                "session_file": str(sess),
+                "ctx_size": 65536,
+                "max_tokens": 8192,
+            }
+            est = estimate_preflight_tokens(st_bloat, presets)
+            self.assertTrue(est.session_bloat_warn)
+            self.assertEqual(est.recommended_ctx, 262144)
+            self.assertEqual(est.recommended_ctx_without_session, 131072)
+            self.assertIn("WASTE:", est.mitigation_summary)
+            self.assertIn("256K vs 128K", est.mitigation_summary)
+            self.assertIn("new chat", est.mitigation_summary)
+
+
 if __name__ == "__main__":
     unittest.main()

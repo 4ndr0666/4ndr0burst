@@ -42,6 +42,7 @@ class TokenEstimate:
     file_count: int
     status: str  # "OK" | "WARN" | "OVER"
     recommended_ctx: int
+    recommended_ctx_without_session: int
     recommended_gpu: str | None
     session_bloat_warn: bool
     mitigation_summary: str
@@ -139,20 +140,25 @@ def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -
 
     sections: list[str] = []
     repo_root: Path | None = None
+    fallback_dir: Path | None = None
     loaded = 0
     total_chars = 0
 
     for p in paths:
         if not p.is_file():
             continue
+        resolved = p.resolve()
+        if fallback_dir is None:
+            fallback_dir = resolved.parent
         if repo_root is None:
-            repo_root = find_git_root(p)
-        rel_label = str(p)
-        if repo_root is not None:
+            repo_root = find_git_root(resolved)
+        base_dir = repo_root if repo_root is not None else fallback_dir
+        rel_label = resolved.name
+        if base_dir is not None:
             try:
-                rel_label = str(p.resolve().relative_to(repo_root))
+                rel_label = str(resolved.relative_to(base_dir))
             except ValueError:
-                rel_label = str(p)
+                rel_label = resolved.name
         raw_bytes = p.read_bytes()
         truncated_note = ""
         if len(raw_bytes) > max_bytes_per_file:
@@ -164,7 +170,7 @@ def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -
         loaded += 1
         total_chars += len(sec)
 
-    return "\n\n".join(sections), loaded, total_chars, repo_root
+    return "\n\n".join(sections), loaded, total_chars, (repo_root if repo_root is not None else fallback_dir)
 
 
 def compose_llm_payload(
@@ -230,6 +236,34 @@ def validate_llm_dispatch_inputs(
     return True, ""
 
 
+def infer_verify_command(raw_paths: str) -> str:
+    """Deterministically infer a local syntax-check command for attached context files."""
+    paths = [p.expanduser() for p in parse_context_paths(raw_paths) if p.expanduser().is_file()]
+    if not paths:
+        return ""
+    checks: list[str] = []
+    py_files: list[str] = []
+    for p in paths:
+        q = shlex.quote(str(p))
+        suf = p.suffix.lower()
+        name_low = p.name.lower()
+        if suf in (".js", ".mjs", ".cjs") or name_low.endswith(".user.js"):
+            checks.append(f"node --check {q}")
+        elif suf == ".py":
+            py_files.append(q)
+        elif suf in (".sh", ".bash"):
+            checks.append(f"bash -n {q}")
+        elif suf == ".zsh":
+            checks.append(f"zsh -n {q}")
+        elif suf == ".json":
+            checks.append(f"python3 -m json.tool {q} >/dev/null")
+        elif suf == ".toml":
+            checks.append(f"python3 -c 'import pathlib, sys, tomllib; tomllib.loads(pathlib.Path(sys.argv[1]).read_text())' {q}")
+    if py_files:
+        checks.insert(0, f"python3 -m py_compile {' '.join(py_files)}")
+    return " && ".join(checks)
+
+
 def estimate_preflight_tokens(
     state: dict[str, Any],
     presets: dict[str, PromptPreset],
@@ -279,6 +313,8 @@ def estimate_preflight_tokens(
         status = "OK"
 
     rec_ctx = next_ctx_tier(needed_total) if status == "OVER" else ctx_size
+    needed_without_sess = (prompt_tokens + file_tokens) + max_tokens + 2048
+    rec_ctx_no_sess = next_ctx_tier(needed_without_sess) if needed_without_sess > ctx_size else ctx_size
     cur_gpu = str(state.get("gpu", "L4")).split(",")[0].strip()
     rec_gpu = "L40S" if (rec_ctx > L4_SAFE_CTX_MAX and cur_gpu == "L4") else None
 
@@ -286,7 +322,12 @@ def estimate_preflight_tokens(
     session_bloat_warn = preset_id != "general" and chat_mode == "chat" and session_tokens > 0
 
     notes: list[str] = []
-    if status == "OVER":
+    if session_bloat_warn:
+        ctx_delta = f" ({rec_ctx // 1024}K vs {rec_ctx_no_sess // 1024}K)" if rec_ctx > rec_ctx_no_sess else ""
+        notes.append(
+            f"WASTE: +{_fmt_k(session_tokens)} stale session tok{ctx_delta} — press [o] one-shot or [n] new chat"
+        )
+    elif status == "OVER":
         src_parts = []
         if file_tokens:
             src_parts.append(f"files={_fmt_k(file_tokens)}")
@@ -299,12 +340,8 @@ def estimate_preflight_tokens(
             fix_parts.append(f"gpu->{rec_gpu}")
         if session_tokens > 0:
             fix_parts.append("[o] one-shot")
-            fix_parts.append("[n] new sess")
+            fix_parts.append("[n] new chat")
         notes.append(f"OVER ({'+'.join(src_parts)}): {' · '.join(fix_parts)}")
-    elif session_bloat_warn:
-        notes.append(
-            f"PRESET '{preset_id}' carries +{_fmt_k(session_tokens)} prior session tok: [o] one-shot (saves credits) · [n] new sess"
-        )
 
     return TokenEstimate(
         input_tokens=input_tokens,
@@ -317,6 +354,7 @@ def estimate_preflight_tokens(
         file_count=file_count,
         status=status,
         recommended_ctx=rec_ctx,
+        recommended_ctx_without_session=rec_ctx_no_sess,
         recommended_gpu=rec_gpu,
         session_bloat_warn=session_bloat_warn,
         mitigation_summary=" | ".join(notes),
