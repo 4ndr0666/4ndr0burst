@@ -77,6 +77,8 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "param.disabled": f"bg:{t['metal900']} {t['textDisabled']}",
         "param.preset.active": f"bg:{t['metal900']} {t['accentEmitter']} bold",
         "param.hint.active": f"bg:{t['metal900']} {t['accentEmitter']}",
+        "preset.desc.rail": f"bg:{t['metal900']} {t['accentEmitterShadow']}",
+        "preset.desc": f"bg:{t['metal900']} {t['metal300']} italic",
         # Flat-etched, debossed badges & command preview (zero raised pill backgrounds)
         "badge.cold": f"bg:{t['metal900']} {t['textDisabled']}",
         "badge.edge": f"bg:{t['metal900']} {t['metal700']}",

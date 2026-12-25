@@ -436,8 +436,12 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     out.append(("class:tab.filament", " ▸ "))
                     out.append(("class:tab.active", f"{pid:<24}\n"))
                     if pobj.summary:
-                        for wline in textwrap.wrap(pobj.summary, width=23):
-                            out.append(("class:param.hint.active", f"   {wline}\n"))
+                        wrapped = textwrap.wrap(pobj.summary, width=21)
+                        last_i = len(wrapped) - 1
+                        for wi, wline in enumerate(wrapped):
+                            glyph = "└" if wi == last_i else "│"
+                            out.append(("class:preset.desc.rail", f"   {glyph} "))
+                            out.append(("class:preset.desc", f"{wline}\n"))
                 else:
                     out.append(("class:tab.cold-edge", " │ "))
                     out.append(("class:tab.inactive", f"{pid:<24}\n"))

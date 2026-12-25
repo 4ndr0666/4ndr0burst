@@ -53,6 +53,11 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertIn("#15FFFF", style["header.stage"])
         self.assertIn("#15FFFF", style["completion-menu.completion.current"])
         self.assertIn("#00666B", style["selected"])
+        # Preset description must be visually distinct from the #15FFFF active preset name
+        self.assertNotIn("#15FFFF", style["preset.desc"])
+        self.assertIn("italic", style["preset.desc"])
+        self.assertIn("#9AA7AC", style["preset.desc"])
+        self.assertIn("#00666B", style["preset.desc.rail"])
 
 
 class TestCatalog(unittest.TestCase):
