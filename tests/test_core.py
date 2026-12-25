@@ -23,6 +23,8 @@ from tui.app import (
     detect_stage,
     extract_saved_artifact,
     format_saved_path,
+    validate_entry_dispatch_inputs,
+    validate_numeric_param,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -391,7 +393,7 @@ class TestLLMWorkbench(unittest.TestCase):
             ok, msg = validate_llm_dispatch_inputs({"preset": pid, "prompt": "", "context_files": ""}, presets)
             self.assertFalse(ok)
             self.assertIn("[WARN]", msg)
-            self.assertIn("[p]", msg)
+            self.assertIn("Space/Enter", msg)
 
         # 2. General also blocks completely empty dispatch
         ok_gen, msg_gen = validate_llm_dispatch_inputs({"preset": "general", "prompt": "   ", "context_files": ""}, presets)
@@ -440,6 +442,67 @@ class TestLLMWorkbench(unittest.TestCase):
         for pid in ("audit-diff", "refactor-diff"):
             lines = textwrap.wrap(presets[pid].summary, width=23)
             self.assertFalse(any(ln.strip().startswith("-u") for ln in lines), f"orphan -u in {pid}: {lines}")
+
+
+
+
+class TestCrossLayerContracts(unittest.TestCase):
+    def test_all_toml_flags_match_modal_worker_main_signatures(self) -> None:
+        import ast
+        from core.catalog import GPU_HOURLY_USD
+
+        tabs = load_catalog(ROOT / "tabs")
+        for t in tabs:
+            for e in t.entries:
+                if e.kind != "modal":
+                    continue
+                self.assertIsNotNone(e.script)
+                for g in (e.default_gpu, *e.gpu_choices):
+                    self.assertIn(g, GPU_HOURLY_USD)
+                tree = ast.parse(e.script.read_text(encoding="utf-8"))
+                main_args: set[str] = set()
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name == "main":
+                        main_args = {a.arg.replace("_", "-") for a in node.args.args}
+                for p in e.params:
+                    if p.flag:
+                        self.assertIn(p.flag.lstrip("-"), main_args, f"{t.tab_id}/{e.entry_id} flag {p.flag} not in main()")
+                    if p.kind == "choice" and p.choices:
+                        self.assertIn(str(p.default), p.choices)
+
+    def test_all_tui_style_classes_defined_in_theme(self) -> None:
+        import re
+
+        style_keys = set(build_prompt_toolkit_style_dict().keys())
+        app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
+        used = set(re.findall(r"class:([a-zA-Z0-9._-]+)", app_src))
+        self.assertEqual(used - style_keys, set())
+
+    def test_non_llm_dispatch_guards_and_numeric_bounds(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+        for tid in ("image-edit", "upscale"):
+            entry = by_id[tid].entries[0]
+            st = initial_state_for_entry(entry)
+            ok, msg = validate_entry_dispatch_inputs(entry, st, {})
+            self.assertFalse(ok)
+            self.assertIn("[WARN]", msg)
+            st["input_path"] = "/tmp/nonexistent_4ndr0_input_path.png"
+            ok_miss, msg_miss = validate_entry_dispatch_inputs(entry, st, {})
+            self.assertFalse(ok_miss)
+            self.assertIn("not found", msg_miss)
+            with tempfile.TemporaryDirectory() as td:
+                st["input_path"] = td
+                ok_dir, _ = validate_entry_dispatch_inputs(entry, st, {})
+                self.assertTrue(ok_dir)
+
+        self.assertTrue(validate_numeric_param("creativity", 4)[0])
+        self.assertFalse(validate_numeric_param("creativity", 9)[0])
+        self.assertTrue(validate_numeric_param("steps", 4)[0])
+        self.assertFalse(validate_numeric_param("steps", 0)[0])
+        self.assertFalse(validate_numeric_param("temperature", -0.1)[0])
+        self.assertTrue(validate_numeric_param("seed", -1)[0])
+        self.assertFalse(validate_numeric_param("seed", -2)[0])
 
 
 if __name__ == "__main__":

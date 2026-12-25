@@ -204,6 +204,45 @@ def build_workbench_footer_tokens(
     return tokens
 
 
+_NUMERIC_BOUNDS: dict[str, tuple[float, float]] = {
+    "creativity": (0, 8),
+    "steps": (1, 50),
+    "temperature": (0.0, 2.0),
+    "max_tokens": (1, 131072),
+    "ctx_size": (1024, 1048576),
+    "seed": (-1, 2**31 - 1),
+}
+
+
+def validate_numeric_param(name: str, value: int | float) -> tuple[bool, str]:
+    """Validate numeric parameter against its worker contract bounds."""
+    bounds = _NUMERIC_BOUNDS.get(name)
+    if bounds is None:
+        return True, ""
+    lo, hi = bounds
+    if value < lo or value > hi:
+        return False, f"[WARN] {name} must be between {lo} and {hi} (got {value})."
+    return True, ""
+
+
+def validate_entry_dispatch_inputs(
+    entry: RunnerEntry,
+    state: dict[str, Any],
+    llm_presets: dict[str, Any],
+) -> tuple[bool, str]:
+    """Fail-closed pre-flight input check across all Modal tabs before dispatching."""
+    if entry.tab_id == "llm":
+        return validate_llm_dispatch_inputs(state, llm_presets)
+    if any(p.name == "input_path" for p in entry.params):
+        raw = str(state.get("input_path", "") or "").strip()
+        if not raw:
+            return False, "[WARN] Select an Input File/Dir (Space/Enter) before running."
+        p = Path(raw).expanduser()
+        if not p.exists():
+            return False, f"[WARN] Input File/Dir not found: {p}"
+    return True, ""
+
+
 def run_tui(tabs: list[TabSpec]) -> int:
     """Launch the full-screen 3lectric6lass v1.2 prompt_toolkit application."""
     try:
@@ -462,7 +501,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
         elif not last_yank_note:
             cont_part = " · [C] cont" if e.tab_id == "llm" else ""
-            parts.append(("class:param.key", f"[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim{cont_part} · [i] workbench"))
+            parts.append(("class:param.key", f"[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim{cont_part} · [Esc] back"))
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
@@ -670,7 +709,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 ("class:footer.key", " v/V"), ("class:footer", " visual "), ("class:footer.sep", "│"),
                 ("class:footer.key", " y"), ("class:footer", " yank "), ("class:footer.sep", "│"),
                 ("class:footer.key", " e"), ("class:footer", " nvim "), ("class:footer.sep", "│"),
-                ("class:footer.key", " i"), ("class:footer", " workbench "), ("class:footer.sep", "│"),
+                ("class:footer.key", " Esc"), ("class:footer", " back "), ("class:footer.sep", "│"),
                 ("class:footer.key", " z"), ("class:footer", " zoom "),
             ]
         e = current_entry()
@@ -1066,12 +1105,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
             st = current_state()
             if editing_param.kind == "int":
                 try:
-                    st[editing_param.name] = int(raw)
+                    ival = int(raw)
+                    ok_b, msg_b = validate_numeric_param(editing_param.name, ival)
+                    if ok_b:
+                        st[editing_param.name] = ival
+                    else:
+                        append_console(msg_b)
                 except ValueError:
                     append_console(f"[WARN] Invalid integer for {editing_param.label}: {raw!r}")
             elif editing_param.kind == "float":
                 try:
-                    st[editing_param.name] = float(raw)
+                    fval = float(raw)
+                    ok_b, msg_b = validate_numeric_param(editing_param.name, fval)
+                    if ok_b:
+                        st[editing_param.name] = fval
+                    else:
+                        append_console(msg_b)
                 except ValueError:
                     append_console(f"[WARN] Invalid float for {editing_param.label}: {raw!r}")
             else:
@@ -1245,12 +1294,12 @@ def run_tui(tabs: list[TabSpec]) -> int:
             return
         entry = current_entry()
         st = current_state()
+        ok_inputs, guard_msg = validate_entry_dispatch_inputs(entry, st, llm_presets)
+        if not ok_inputs:
+            append_console(guard_msg)
+            event.app.invalidate()
+            return
         if entry.tab_id == "llm":
-            ok_inputs, guard_msg = validate_llm_dispatch_inputs(st, llm_presets)
-            if not ok_inputs:
-                append_console(guard_msg)
-                event.app.invalidate()
-                return
             for note in auto_mitigate_llm_state(st, llm_presets):
                 append_console(note)
         argv, extra_env = build_command(entry, st, materialize_files=True)

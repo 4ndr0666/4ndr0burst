@@ -17,7 +17,7 @@ Unified `linutil`-style terminal workbench for scale-to-zero Modal GPU runners. 
   - `runner.py`: Shared non-TTY async subprocess streamer (`stdin=DEVNULL`, `NO_COLOR=1`, `TERM=dumb`, ANSI stripping, USD cost parser, `SIGTERM -> SIGKILL` cancel).
   - `io_helpers.py`: `$EDITOR` prompt transport, persisted `system_prompt.txt`, `fzf` single & multi-select path pickers, Wayland/X11 clipboard yank, `lf`-style `$EDITOR` launch, atomic `.tmp + os.replace()` writes, and auto-incrementing `_001`/`_002` naming.
   - `theme_3lg.py`: Canonical `3lectric6lass v1.2` 24-bit TrueColor palette (`#0D1419` root, `#111A20` panel, `#080D11` recess, `#15FFFF` active filament only).
-- **`tui/app.py`**: Thin `prompt_toolkit` presentation layer (`ColorDepth.TRUE_COLOR`, auto-expanding `HUD-ZOOM` console, `ConsoleLexer` cyan model output vs. dim Modal logs, live `● WARM` / `○ COLD` container badge, and `run_in_terminal()` `$EDITOR`/`fzf` handoffs).
+- **`tui/app.py`**: Thin `prompt_toolkit` presentation layer (`ColorDepth.TRUE_COLOR`, auto-expanding `HUD-ZOOM` console, `ConsoleLexer` cyan model output vs. dim Modal logs, live `● HOT` / `○ COLD` container badge, and `run_in_terminal()` `$EDITOR`/`fzf` handoffs).
 - **`tabs/`**: Standalone Modal runners (`modal_qwen4.py`, `modal_firered_edit.py`, `modal_kandinsky_imagesr.py`), declarative `tab_data.toml` manifests, and `tabs/llm/presets.toml`. Every `modal_*.py` remains 100% runnable standalone via `modal run`.
 
 ## Cost & Offload Matrix
@@ -49,7 +49,7 @@ python3 -m unittest discover -s tests -v
 ### Workbench
 - `1`–`4` / `Tab` / `Shift+Tab`: Switch tab (`LLM`, `Image Edit`, `Upscale`, `Ops / Cost`)
 - `m`: Cycle model within the active tab
-- `j`/`k` or `Up`/`Down`: Select parameter
+- `↑`/`↓` *(or `j`/`k`)*: Select parameter (or select command on `Ops / Cost`)
 - `Space` / `Enter`: Toggle boolean, cycle enum, edit inline (`Tab` autocompletes paths, `Ctrl-F` opens `fzf`), or open `$EDITOR`
 - `p`: Open `fzf` picker (`fzf --multi` with `Tab` multi-select on `Context Files`)
 - `e` / `s` / `u`: `$EDITOR` user prompt / persisted system prompt / clear system prompt
@@ -66,7 +66,7 @@ python3 -m unittest discover -s tests -v
 - `v` / `V`: Toggle character-wise or line-wise visual selection
 - `y`: Yank visual selection (or current line, stripping `> ` prefix) to system clipboard (`wl-copy` / `xclip` / `xsel`)
 - `e`: Open last saved output file (or live console scratch buffer) directly in `$EDITOR` (`nvim`)
-- `i` / `Esc`: Exit visual mode / return to Workbench
+- `Esc` *(or `i`)*: Exit visual mode / return from console
 
 ## LLM Audit & Unified-Diff Workbench
 
@@ -84,7 +84,7 @@ python3 -m unittest discover -s tests -v
 5. **Run (`[r]`) → Auto-Extract & Verify → Apply (`[a]`)**:
    - On completion in `audit-diff` or `refactor-diff`, `4ndr0burst` extracts the fenced `diff` block into a sibling `.patch` file and dry-runs `git apply --check --recount --ignore-whitespace` (`--recount` fixes LLM hunk line-count drift automatically).
    - When the HUD shows **`PATCH OK [a]=apply`**, press **`[a]`** to apply the patch in the target repo and trigger `Verify Cmd`.
-6. **Warm/Cold Container Status**: The header bar polls `modal container list` asynchronously every 30s and displays `● WARM(N)` while a container is active or `○ COLD` once scaled to zero.
+6. **Warm/Cold Container Status**: The header bar polls `modal container list` asynchronously every 30s and displays `● HOT(N)` while a container is active or `○ COLD` once scaled to zero.
 
 ## Tuning & Troubleshooting: Qwen4 Large Files & Continuations
 

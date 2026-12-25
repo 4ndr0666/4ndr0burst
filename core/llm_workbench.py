@@ -216,16 +216,16 @@ def validate_llm_dispatch_inputs(
         if missing:
             preview = ", ".join(Path(m).name for m in missing[:3])
             suffix = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
-            return False, f"[WARN] Context file(s) not found: {preview}{suffix}. Re-pick with [p]."
+            return False, f"[WARN] Context file(s) not found: {preview}{suffix}. Re-pick with Space/Enter."
 
     has_files = bool(parsed_paths)
     if not user_prompt and not has_files:
         if preset_id != "general":
             return (
                 False,
-                f"[WARN] Preset '{preset_id}' needs input: attach Context Files ([p]) or compose a User Prompt ([e]) first.",
+                f"[WARN] Preset '{preset_id}' needs input: attach Context Files (Space/Enter) or compose a User Prompt ([e]) first.",
             )
-        return False, "[WARN] Compose a User Prompt ([e]) or attach Context Files ([p]) before running."
+        return False, "[WARN] Compose a User Prompt ([e]) or attach Context Files (Space/Enter) before running."
 
     return True, ""
 
