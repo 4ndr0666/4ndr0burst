@@ -14,6 +14,7 @@ import asyncio
 import re
 import shlex
 import shutil
+import textwrap
 import time
 from pathlib import Path
 from typing import Any
@@ -422,6 +423,31 @@ def run_tui(tabs: list[TabSpec]) -> int:
             else:
                 out.append(("class:tab.cold-edge", "   "))
                 out.append(("class:tab.inactive", f"{label:<24}\n"))
+
+        if t.tab_id == "llm" and llm_presets:
+            st = current_state()
+            active_pid = str(st.get("preset", "general"))
+            out.append(("class:param.key", "\n // PRESETS\n"))
+            for pid, pobj in llm_presets.items():
+                if pid == active_pid:
+                    out.append(("class:tab.filament", " ▸ "))
+                    out.append(("class:tab.active", f"{pid:<24}\n"))
+                    if pobj.summary:
+                        for wline in textwrap.wrap(pobj.summary, width=23):
+                            out.append(("class:param.hint.active", f"   {wline}\n"))
+                else:
+                    out.append(("class:tab.cold-edge", " │ "))
+                    out.append(("class:tab.inactive", f"{pid:<24}\n"))
+
+            out.append(("class:param.key", "\n // PRESET USAGE\n"))
+            est = estimate_preflight_tokens(st, llm_presets)
+            if est.session_bloat_warn:
+                out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
+            out.append(("class:param.hint.active", " [o] one-shot (saves $)\n"))
+            out.append(("class:param.hint.active", " [n] fresh session\n"))
+            out.append(("class:param.hint.active", " [p] fzf multi-select\n"))
+            out.append(("class:param.hint.active", " [a] apply .patch+check\n"))
+            out.append(("class:param.hint.active", " [C] continue output\n"))
         return out
 
     def format_param_value(p: ParamSpec, val: Any) -> str:
@@ -470,21 +496,6 @@ def run_tui(tabs: list[TabSpec]) -> int:
         sel = current_param()
         if sel and sel.help_text:
             out.append(("class:param.key", f"\n   hint: {sel.help_text}\n"))
-        if e.tab_id == "llm" and llm_presets:
-            active_pid = str(st.get("preset", "general"))
-            out.append(("class:param.key", "   presets: "))
-            for i_p, (pid, pobj) in enumerate(llm_presets.items()):
-                if i_p > 0:
-                    out.append(("class:badge.edge", " · "))
-                if pid == active_pid:
-                    out.append(("class:param.preset.active", f"⟨{pid}⟩"))
-                else:
-                    out.append(("class:param.key", pid))
-            out.append(("class:param.key", "\n"))
-            ap = llm_presets.get(active_pid)
-            if ap and ap.summary:
-                out.append(("class:param.key", "   preset info: "))
-                out.append(("class:param.hint.active", f"{ap.preset_id} — {ap.summary}\n"))
         return out
 
     def _etched_tag(out: list[tuple[str, str]], cls: str, label: str) -> None:
@@ -868,13 +879,6 @@ def run_tui(tabs: list[TabSpec]) -> int:
             idx = p.choices.index(cur) if cur in p.choices else -1
             new_val = p.choices[(idx + 1) % len(p.choices)]
             st[p.name] = new_val
-            if p.name == "preset" and current_entry().tab_id == "llm" and new_val != "general":
-                est = estimate_preflight_tokens(st, llm_presets)
-                if est.session_bloat_warn:
-                    append_console(
-                        f"[PRESET] '{new_val}' carries +{est.session_tokens / 1000:.1f}K prior session tok — "
-                        "press [o] for one-shot (saves credits) or [n] for fresh session; keep chat only if prior turns are needed."
-                    )
         elif p.kind in ("editor", "system_editor"):
             _open_editor_for(p)
         else:
