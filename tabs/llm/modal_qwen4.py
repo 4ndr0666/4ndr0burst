@@ -288,7 +288,7 @@ class Qwen4Worker:
     """Warm GPU worker running Qwen4-35B-A3B-Cloudroom-GGUF via local llama-server."""
 
     quant: str = modal.parameter(default="3bit")
-    ctx_size: int = modal.parameter(default=16384)
+    ctx_size: int = modal.parameter(default=65536)
 
     @modal.enter()
     def start_server(self) -> None:
@@ -340,7 +340,7 @@ class Qwen4Worker:
         messages: list[dict[str, str]],
         stream_q: modal.Queue,
         temperature: float = 0.6,
-        max_tokens: int = 2048,
+        max_tokens: int = 8192,
         reasoning: str = "off",
     ) -> tuple[str, float]:
         """Stream token deltas over modal.Queue; final event is ('__DONE__', summary, est_usd)."""
@@ -433,9 +433,9 @@ def main(
     output_dir: str = DEFAULT_OUT_DIR,
     quant: str = "3bit",
     temperature: float = 0.6,
-    max_tokens: int = 2048,
+    max_tokens: int = 8192,
     reasoning: str = "off",
-    ctx_size: int = 16384,
+    ctx_size: int = 65536,
 ) -> None:
     """Stream one prompt, a rolling chat session, or a batch manifest on a warm Modal GPU."""
     eff_system = system

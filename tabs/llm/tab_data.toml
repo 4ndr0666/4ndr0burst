@@ -85,7 +85,7 @@ name = "max_tokens"
 label = "Max Tokens"
 kind = "int"
 flag = "--max-tokens"
-default = 2048
+default = 8192
 help = "Maximum completion tokens per turn."
 
 [[entries.params]]
@@ -93,7 +93,7 @@ name = "ctx_size"
 label = "Context Size"
 kind = "int"
 flag = "--ctx-size"
-default = 16384
+default = 65536
 help = "llama-server context window (Q8_0 KV cache)."
 
 [[entries.params]]

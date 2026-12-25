@@ -59,12 +59,12 @@ python3 -m unittest discover -s tests -v
 
 Qwen4-35B-A3B supports a **1,048,576-token (1M) native context window**. Its 3:1 Gated DeltaNet linear-attention to sparse-attention architecture keeps KV-cache growth low, and `4ndr0burst` already enables `q8_0` KV-cache quantization with CPU PLE offload so 64K–128K context fits cleanly on an L4.
 
-Typical source code averages **10–15 tokens/line** (~20K–30K tokens for 2,000 lines). Because Workbench defaults (`Context Size = 16384`, `Max Tokens = 2048`) will truncate large files, override these fields before running:
+Typical source code averages **10–15 tokens/line** (~20K–30K tokens for 2,000 lines). Because Workbench defaults (`Context Size = 65536`, `Max Tokens = 8192`) handle most large files out of the box; bump further for multi-turn or full-file rewrites:
 
 | Parameter | Default | Recommended (2K+ lines) | Notes |
 | --- | --- | --- | --- |
-| **Context Size** | `16384` | `65536` (or `131072`) | Use `131072` for multi-turn refactors on the same file. |
-| **Max Tokens** | `2048` | `8192` – `16384` (up to `32768`) | ~1,000 lines of output takes ~10K–15K tokens. |
+| **Context Size** | `65536` | `65536` (or `131072`) | Use `131072` for multi-turn refactors on the same file. |
+| **Max Tokens** | `8192` | `8192` – `16384` (up to `32768`) | ~1,000 lines of output takes ~10K–15K tokens. |
 | **Quantization** | default | `4bit` *(optional)* | Sharper precision on large code refactors (L4 or L40S). |
 
 > **Tip:** For large-file edits, ask Qwen4 for a **unified diff** instead of a full-file rewrite. Keeping output under ~1,000 tokens avoids `Max Tokens` cutoffs altogether.
