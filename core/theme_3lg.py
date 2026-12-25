@@ -55,7 +55,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "frame.label.active": f"bg:{t['metal900']} {t['metal300']} bold",
         # Header rail (flat-etched on recessed metal950 channel)
         "header": f"bg:{t['metal950']} {t['textSecondary']}",
-        "header.glyph": f"bg:{t['metal950']} {t['metal300']} bold",
+        "header.glyph": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "header.wordmark": f"bg:{t['metal950']} {t['textPrimary']} bold",
         "header.meta": f"bg:{t['metal950']} {t['textDisabled']}",
         "header.stage": f"bg:{t['metal950']} {t['accentEmitter']} bold",
@@ -64,7 +64,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "header.err": f"bg:{t['metal950']} {t['danger']} bold",
         # Left tab rail (cold charcoal inactive; recessed metal950 groove on active)
         "tab.inactive": f"bg:{t['metal900']} {t['textDisabled']}",
-        "tab.active": f"bg:{t['metal950']} {t['metal100']} bold",
+        "tab.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "tab.filament": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "tab.cold-edge": f"bg:{t['metal900']} {t['metal700']}",
         # Model & parameter rows (flat charcoal inactive; deep carved metal950 groove + #15FFFF on active ONLY)
@@ -75,6 +75,8 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "param.val": f"bg:{t['metal900']} {t['textSecondary']}",
         "param.val.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "param.disabled": f"bg:{t['metal900']} {t['textDisabled']}",
+        "param.preset.active": f"bg:{t['metal900']} {t['accentEmitter']} bold",
+        "param.hint.active": f"bg:{t['metal900']} {t['accentEmitter']}",
         # Flat-etched, debossed badges & command preview (zero raised pill backgrounds)
         "badge.cold": f"bg:{t['metal900']} {t['textDisabled']}",
         "badge.edge": f"bg:{t['metal900']} {t['metal700']}",
@@ -84,7 +86,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "badge.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "cmd.preview": f"bg:{t['metal900']} {t['textSecondary']}",
         # Recessed console output (cyan differentiates live model output from dim Modal logs)
-        "console": f"bg:{t['metal950']} {t['textPrimary']}",
+        "console": f"bg:{t['metal950']} {t['accentEmitter']}",
         "console.model": f"bg:{t['metal950']} {t['accentEmitter']}",
         "console.stream": f"bg:{t['metal950']} {t['metal100']}",
         "console.ok": f"bg:{t['metal950']} {t['success']}",
@@ -97,6 +99,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "footer.sep": f"bg:{t['metal950']} {t['metal700']}",
         "footer.key": f"bg:{t['metal950']} {t['textSecondary']} bold",
         "footer.key.primary": f"bg:{t['metal950']} {t['accentEmitter']} bold",
+        "footer.key.run": f"bg:{t['metal950']} {t['success']} bold",
         "footer.key.danger": f"bg:{t['metal950']} {t['danger']} bold",
         # Dialog / inline prompt input
         "dialog": f"bg:{t['metal900']} {t['textPrimary']}",

@@ -359,18 +359,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
         warm_badge: tuple[str, str] | None = None
         if warm_containers_count is not None:
             if warm_containers_count > 0:
-                warm_badge = ("class:header.ok", f"● WARM({warm_containers_count}) │ ")
+                warm_badge = ("class:header.stage", f"● HOT({warm_containers_count}) ")
             else:
-                warm_badge = ("class:header.meta", "○ COLD │ ")
+                warm_badge = ("class:header.err", "○ COLD ")
         parts: list[tuple[str, str]] = [
             ("class:header.glyph", f" {BRAND_GLYPH} "),
             ("class:header.wordmark", f"{WORDMARK} "),
             ("class:header.meta", f"// 3LECTRIC6LASS v{SPEC_VERSION}  │  "),
-            ("class:header.meta", f"TAB: {current_tab().name}  │  "),
-            ("class:header.meta", f"GPU: {gpu} ({rate})  │  "),
+            ("class:header.stage", f"TAB: {current_tab().name}"),
+            ("class:header.meta", f"  │  GPU: {gpu} ({rate})  │  "),
         ]
         if warm_badge is not None:
             parts.append(warm_badge)
+            parts.append(("class:header.meta", " │ "))
         parts.append(state_badge)
         return parts
 
@@ -405,22 +406,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
         out: list[tuple[str, str]] = [("class:param.key", " // TABS\n")]
         for idx, t in enumerate(tabs):
             if idx == tab_idx:
-                out.append(("class:tab.cold-edge", " ┃ "))
-                out.append(("class:frame.label.active", f"[{idx + 1}] {t.name:<17}\n"))
+                out.append(("class:tab.filament", " ┃ "))
+                out.append(("class:tab.active", f"[{idx + 1}] {t.name:<19}\n"))
             else:
                 out.append(("class:tab.cold-edge", " │ "))
-                out.append(("class:tab.inactive", f"[{idx + 1}] {t.name:<17}\n"))
+                out.append(("class:tab.inactive", f"[{idx + 1}] {t.name:<19}\n"))
         out.append(("class:param.key", "\n // MODELS\n"))
         t = current_tab()
         cur_eidx = entry_idx_by_tab.get(t.tab_id, 0)
         for idx, e in enumerate(t.entries):
-            label = e.name[:21]
+            label = e.name[:24]
             if idx == cur_eidx:
-                out.append(("class:tab.cold-edge", " ▸ "))
-                out.append(("class:frame.label.active", f"{label:<21}\n"))
+                out.append(("class:tab.filament", " ▸ "))
+                out.append(("class:tab.active", f"{label:<24}\n"))
             else:
                 out.append(("class:tab.cold-edge", "   "))
-                out.append(("class:tab.inactive", f"{label:<21}\n"))
+                out.append(("class:tab.inactive", f"{label:<24}\n"))
         return out
 
     def format_param_value(p: ParamSpec, val: Any) -> str:
@@ -476,13 +477,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 if i_p > 0:
                     out.append(("class:badge.edge", " · "))
                 if pid == active_pid:
-                    out.append(("class:frame.label.active", f"⟨{pid}⟩"))
+                    out.append(("class:param.preset.active", f"⟨{pid}⟩"))
                 else:
                     out.append(("class:param.key", pid))
             out.append(("class:param.key", "\n"))
             ap = llm_presets.get(active_pid)
             if ap and ap.summary:
-                out.append(("class:param.val", f"   preset info: {ap.preset_id} — {ap.summary}\n"))
+                out.append(("class:param.key", "   preset info: "))
+                out.append(("class:param.hint.active", f"{ap.preset_id} — {ap.summary}\n"))
         return out
 
     def _etched_tag(out: list[tuple[str, str]], cls: str, label: str) -> None:
@@ -571,7 +573,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             ("class:footer.key", " o/n"), ("class:footer", " 1-shot/sess "), ("class:footer.sep", "│"),
             ("class:footer.key", " C/a"), ("class:footer", " cont/apply "), ("class:footer.sep", "│"),
             ("class:footer.key", " z"), ("class:footer", " zoom "), ("class:footer.sep", "│"),
-            ("class:footer.key.primary", " r"), ("class:footer", " RUN "), ("class:footer.sep", "│"),
+            ("class:footer.key.run", " r"), ("class:footer", " RUN "), ("class:footer.sep", "│"),
             ("class:footer.key.danger", " x"), ("class:footer", " stop "), ("class:footer.sep", "│"),
             ("class:footer.key", " q"), ("class:footer", " quit "),
         ]
@@ -594,7 +596,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     hud_strip_win = Window(content=FormattedTextControl(render_hud_strip), height=1, style="class:panel")
     tab_rail_win = Window(
         content=FormattedTextControl(render_tab_rail),
-        width=Dimension(min=24, preferred=26, max=28),
+        width=Dimension(min=27, preferred=29, max=31),
         style="class:panel",
     )
     workbench_win = Window(
