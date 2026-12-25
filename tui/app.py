@@ -146,6 +146,15 @@ def format_saved_path(saved_file: str, saved_dir: str) -> str:
     return saved_dir or saved_file
 
 
+def active_nav_category(tab_id: str, has_params: bool, selected_param_name: str | None) -> str:
+    """Return which NAVIGATION section header ('tabs' | 'models' | 'presets') is contextually active."""
+    if tab_id == "llm" and selected_param_name == "preset":
+        return "presets"
+    if has_params:
+        return "models"
+    return "tabs"
+
+
 def run_tui(tabs: list[TabSpec]) -> int:
     """Launch the full-screen 3lectric6lass v1.2 prompt_toolkit application."""
     try:
@@ -407,16 +416,38 @@ def run_tui(tabs: list[TabSpec]) -> int:
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = [("class:param.key", " // TABS\n")]
-        for idx, t in enumerate(tabs):
+        t = current_tab()
+        cur_e = current_entry()
+        sel_p = current_param()
+        focused_console = is_console_active_now()
+        act_cat = "" if focused_console else active_nav_category(
+            t.tab_id,
+            bool(cur_e.params),
+            sel_p.name if sel_p is not None else None,
+        )
+
+        out: list[tuple[str, str]] = []
+        if act_cat == "tabs":
+            out.append(("class:trace.rail", " ┌─ "))
+            out.append(("class:nav.header.active", "// TABS\n"))
+        else:
+            out.append(("class:param.key", " // TABS\n"))
+
+        for idx, tab_item in enumerate(tabs):
             if idx == tab_idx:
                 out.append(("class:tab.filament", " ┃ "))
-                out.append(("class:tab.active", f"[{idx + 1}] {t.name:<19}\n"))
+                out.append(("class:tab.active", f"[{idx + 1}] {tab_item.name:<19}\n"))
             else:
-                out.append(("class:tab.cold-edge", " │ "))
-                out.append(("class:tab.inactive", f"[{idx + 1}] {t.name:<19}\n"))
-        out.append(("class:param.key", "\n // MODELS\n"))
-        t = current_tab()
+                edge_cls = "class:trace.rail" if (act_cat == "tabs" and idx < tab_idx) else "class:tab.cold-edge"
+                out.append((edge_cls, " │ "))
+                out.append(("class:tab.inactive", f"[{idx + 1}] {tab_item.name:<19}\n"))
+
+        if act_cat == "models":
+            out.append(("class:trace.rail", "\n ┌─ "))
+            out.append(("class:nav.header.active", "// MODELS\n"))
+        else:
+            out.append(("class:param.key", "\n // MODELS\n"))
+
         cur_eidx = entry_idx_by_tab.get(t.tab_id, 0)
         for idx, e in enumerate(t.entries):
             label = e.name[:24]
@@ -424,14 +455,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 out.append(("class:tab.filament", " ▸ "))
                 out.append(("class:tab.active", f"{label:<24}\n"))
             else:
-                out.append(("class:tab.cold-edge", "   "))
+                edge_cls = "class:trace.rail" if (act_cat == "models" and idx < cur_eidx) else "class:tab.cold-edge"
+                edge_glyph = " │ " if (act_cat == "models" and idx < cur_eidx) else "   "
+                out.append((edge_cls, edge_glyph))
                 out.append(("class:tab.inactive", f"{label:<24}\n"))
 
         if t.tab_id == "llm" and llm_presets:
             st = current_state()
             active_pid = str(st.get("preset", "general"))
-            out.append(("class:param.key", "\n // PRESETS\n"))
-            for pid, pobj in llm_presets.items():
+            if act_cat == "presets":
+                out.append(("class:trace.rail", "\n ┌─ "))
+                out.append(("class:nav.header.active", "// PRESETS\n"))
+            else:
+                out.append(("class:param.key", "\n // PRESETS\n"))
+            preset_keys = list(llm_presets.keys())
+            active_pidx = preset_keys.index(active_pid) if active_pid in preset_keys else -1
+            for pidx, (pid, pobj) in enumerate(llm_presets.items()):
                 if pid == active_pid:
                     out.append(("class:tab.filament", " ▸ "))
                     out.append(("class:tab.active", f"{pid:<24}\n"))
@@ -443,7 +482,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
                             out.append(("class:preset.desc.rail", f"   {glyph} "))
                             out.append(("class:preset.desc", f"{wline}\n"))
                 else:
-                    out.append(("class:tab.cold-edge", " │ "))
+                    edge_cls = "class:trace.rail" if (act_cat == "presets" and pidx < active_pidx) else "class:tab.cold-edge"
+                    out.append((edge_cls, " │ "))
                     out.append(("class:tab.inactive", f"{pid:<24}\n"))
 
             out.append(("class:param.key", "\n // PRESET USAGE\n"))
@@ -499,14 +539,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
             is_sel = idx == param_idx and not focused_console
             if is_sel:
                 out.append(("class:item.cursor", " ▸ "))
-                out.append(("class:item.selected", f"{p.label:<18} "))
+                if len(p.label) <= 16:
+                    leader = "─" * (17 - len(p.label))
+                    out.append(("class:item.selected", f"{p.label} "))
+                    out.append(("class:trace.leader", f"{leader} "))
+                else:
+                    out.append(("class:item.selected", f"{p.label:<18} "))
                 out.append(("class:param.val.active", f"{val_str} \n"))
+                if p.help_text:
+                    out.append(("class:trace.rail", "   └ "))
+                    out.append(("class:param.desc", f"{p.help_text}\n"))
             else:
                 out.append(("class:item.inactive", f"   {p.label:<18} "))
                 out.append(("class:param.val", f"{val_str}\n"))
-        sel = current_param()
-        if sel and sel.help_text:
-            out.append(("class:param.key", f"\n   hint: {sel.help_text}\n"))
         return out
 
     def _etched_tag(out: list[tuple[str, str]], cls: str, label: str) -> None:

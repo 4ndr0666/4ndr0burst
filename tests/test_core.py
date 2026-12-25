@@ -17,6 +17,7 @@ from core.io_helpers import (
 from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
 from tui.app import (
+    active_nav_category,
     classify_console_line,
     detect_stage,
     extract_saved_artifact,
@@ -58,6 +59,13 @@ class TestTheme3lectric6lass(unittest.TestCase):
         self.assertIn("italic", style["preset.desc"])
         self.assertIn("#9AA7AC", style["preset.desc"])
         self.assertIn("#00666B", style["preset.desc.rail"])
+        self.assertIn("#00666B", style["trace.rail"])
+        self.assertIn("#00666B", style["trace.leader"])
+        self.assertIn("#15FFFF", style["nav.header.active"])
+        self.assertIn("italic", style["param.desc"])
+        self.assertEqual(active_nav_category("llm", True, "preset"), "presets")
+        self.assertEqual(active_nav_category("llm", True, "gpu"), "models")
+        self.assertEqual(active_nav_category("ops", False, None), "tabs")
 
 
 class TestCatalog(unittest.TestCase):
