@@ -52,3 +52,38 @@ python3 -m unittest discover -s tests -v
 - `e` / `s` / `u`: `$EDITOR` user prompt / persisted system prompt / clear system prompt
 - `n`: Rotate to next numbered chat session (`session_NNN.json`, never overwrites)
 - `r` / `x` / `c` / `q`: Run / Cancel (`SIGTERM`) / Clear console / Quit
+
+## Tuning & Troubleshooting: Qwen4 Large Files & Continuations
+
+### Context Window & Parameter Sizing (2,000+ Line Files)
+
+Qwen4-35B-A3B supports a **1,048,576-token (1M) native context window**. Its 3:1 Gated DeltaNet linear-attention to sparse-attention architecture keeps KV-cache growth low, and `4ndr0burst` already enables `q8_0` KV-cache quantization with CPU PLE offload so 64K–128K context fits cleanly on an L4.
+
+Typical source code averages **10–15 tokens/line** (~20K–30K tokens for 2,000 lines). Because Workbench defaults (`Context Size = 16384`, `Max Tokens = 2048`) will truncate large files, override these fields before running:
+
+| Parameter | Default | Recommended (2K+ lines) | Notes |
+| --- | --- | --- | --- |
+| **Context Size** | `16384` | `65536` (or `131072`) | Use `131072` for multi-turn refactors on the same file. |
+| **Max Tokens** | `2048` | `8192` – `16384` (up to `32768`) | ~1,000 lines of output takes ~10K–15K tokens. |
+| **Quantization** | default | `4bit` *(optional)* | Sharper precision on large code refactors (L4 or L40S). |
+
+> **Tip:** For large-file edits, ask Qwen4 for a **unified diff** instead of a full-file rewrite. Keeping output under ~1,000 tokens avoids `Max Tokens` cutoffs altogether.
+
+### Continuing Truncated Output (Hit `Max Tokens`)
+
+In default **`chat` mode**, completed partial output is already stored in your active `Session File` and saved under `~/qwen4/outputs/`:
+
+1. Stay on the same `Session File` (`Session Mode = chat`; do **not** press `[n]`).
+2. Raise **`Max Tokens`** to `16384` or `32768` (keep `Context Size` at `65536`+).
+3. Press **`[e]`** and send an anchored continuation prompt:
+   ```text
+   Continue verbatim starting on the exact next line after:
+   <paste the last 2–3 lines printed>
+
+   Do not repeat any prior code, do not summarize, and output only the remaining code to the end of the file.
+   ```
+4. Press **`[r]`** to run, then stitch the two saved `.md` outputs together in `nvim`.
+
+### Recovering from a Timeout (`ERR`)
+
+Failed/timed-out runs do **not** append to `session_001.json`. Press **`e`** in the console pane to open the output buffer in `nvim`, grab the last ~50 lines generated, paste that tail alongside the remainder of your source file, and instruct Qwen4 to continue from that exact line.

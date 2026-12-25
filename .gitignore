@@ -177,3 +177,5 @@ logs/
 *.deb
 *.rpm
 core/__pycache__/theme_3lg.cpython-314.pyc
+core/__pycache__/io_helpers.cpython-314.pyc
+tests/__pycache__/test_core.cpython-314.pyc
