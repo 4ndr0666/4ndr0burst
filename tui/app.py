@@ -443,11 +443,15 @@ def run_tui(tabs: list[TabSpec]) -> int:
             est = estimate_preflight_tokens(st, llm_presets)
             if est.session_bloat_warn:
                 out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
-            out.append(("class:param.hint.active", " [o] one-shot (saves $)\n"))
-            out.append(("class:param.hint.active", " [n] fresh session\n"))
-            out.append(("class:param.hint.active", " [p] fzf multi-select\n"))
-            out.append(("class:param.hint.active", " [a] apply .patch+check\n"))
-            out.append(("class:param.hint.active", " [C] continue output\n"))
+            for k_tok, k_desc in (
+                ("[o]", " one-shot (saves $)"),
+                ("[n]", " fresh session"),
+                ("[p]", " fzf multi-select"),
+                ("[a]", " apply .patch+check"),
+                ("[C]", " continue output"),
+            ):
+                out.append(("class:param.hint.active", f" {k_tok}"))
+                out.append(("class:param.val", f"{k_desc}\n"))
         return out
 
     def format_param_value(p: ParamSpec, val: Any) -> str:
@@ -519,10 +523,11 @@ def run_tui(tabs: list[TabSpec]) -> int:
         est = estimate_preflight_tokens(st, llm_presets) if e.tab_id == "llm" else None
         if est is not None:
             tok_in = f"{est.input_tokens / 1000:.1f}K" if est.input_tokens >= 1000 else str(est.input_tokens)
+            tok_out = f"{est.max_tokens / 1000:.0f}K" if est.max_tokens >= 1000 else str(est.max_tokens)
             tok_ctx = f"{est.ctx_size / 1000:.0f}K" if est.ctx_size >= 1000 else str(est.ctx_size)
             tok_cls = "class:badge.ok" if est.status == "OK" else ("class:badge.warn" if est.status == "WARN" else "class:badge.err")
             files_tag = f" +{est.file_count}F" if est.file_count else ""
-            _etched_tag(out, tok_cls, f"TOK:~{tok_in}/{tok_ctx} ({est.pct:.0f}%){files_tag}")
+            _etched_tag(out, tok_cls, f"TOK:~{tok_in}+{tok_out}/{tok_ctx} ({est.pct:.0f}%){files_tag}")
 
         out.append(("class:param.key", "\n CHECKS: "))
         for res in check_preconditions(e):
