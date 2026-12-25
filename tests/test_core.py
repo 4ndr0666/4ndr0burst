@@ -169,5 +169,99 @@ class TestConsoleHUD(unittest.TestCase):
         self.assertEqual(stage, "FINISHING")
 
 
+
+class TestLLMWorkbench(unittest.TestCase):
+    def test_presets_load_and_compose_audit_diff(self) -> None:
+        from core.llm_workbench import compose_llm_payload, estimate_preflight_tokens, load_presets
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        self.assertIn("audit-diff", presets)
+        self.assertTrue(presets["audit-diff"].expects_diff)
+        self.assertFalse(presets["general"].expects_diff)
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "sample.py"
+            f.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            st = {
+                "preset": "audit-diff",
+                "context_files": str(f),
+                "prompt": "Check for edge cases.",
+                "system": "",
+                "chat_mode": "one-shot",
+                "ctx_size": 65536,
+            }
+            prompt, sys_txt, fcount, _ = compose_llm_payload(st, presets)
+            self.assertEqual(fcount, 1)
+            self.assertIn("=== FILE:", prompt)
+            self.assertIn("def add(a, b):", prompt)
+            self.assertIn("unified git diff", sys_txt.lower())
+
+            est = estimate_preflight_tokens(st, presets)
+            self.assertGreater(est.input_tokens, 20)
+            self.assertEqual(est.file_count, 1)
+            self.assertEqual(est.status, "OK")
+
+            st_small = dict(st, ctx_size=10)
+            est_over = estimate_preflight_tokens(st_small, presets)
+            self.assertEqual(est_over.status, "OVER")
+
+    def test_extract_and_verify_patch_with_git_apply_recount(self) -> None:
+        import subprocess
+        from core.llm_workbench import apply_verified_patch, extract_unified_diff, verify_and_save_patch
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            target = repo / "app.py"
+            target.write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+
+            # Deliberately wrong hunk line counts (@@ -1,99 +1,99 @@) to prove --recount recovers
+            md = repo / "out_001.md"
+            md.write_text(
+                "# Response\n\n```diff\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -1,99 +1,99 @@\n"
+                " a = 1\n"
+                "-b = 2\n"
+                "+b = 42\n"
+                " c = 3\n"
+                "```\n",
+                encoding="utf-8",
+            )
+            extracted = extract_unified_diff(md.read_text(encoding="utf-8"))
+            self.assertIn("+b = 42", extracted)
+
+            res = verify_and_save_patch(md, repo_root=repo)
+            self.assertTrue(res.ok, res.detail)
+            self.assertIsNotNone(res.patch_path)
+            self.assertTrue(res.patch_path.is_file())
+
+            applied, msg = apply_verified_patch(res)
+            self.assertTrue(applied, msg)
+            self.assertIn("b = 42", target.read_text(encoding="utf-8"))
+
+    def test_continuation_prompt_and_warm_container_parser(self) -> None:
+        from core.llm_workbench import build_continuation_prompt, parse_warm_containers
+
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "run_001.md"
+            md.write_text(
+                "# Prompt\n\nhi\n\n## Response (3bit | 10 tok)\n\nline1\nline2\nline3\nline4\n",
+                encoding="utf-8",
+            )
+            cont = build_continuation_prompt(md)
+            self.assertIn("line2\nline3\nline4", cont)
+            self.assertIn("Continue verbatim", cont)
+
+        sample_table = (
+            "│ ta-01MAKPTFJYZ3GV8ASXRQ7FE6XR │ ap-euU0lfO0eb0ZbPxybJnvk0 │ kandinsky-imagesr-2-0 │ 2026-12-24 03:41 CST │\n"
+        )
+        cnt, apps = parse_warm_containers(sample_table)
+        self.assertEqual(cnt, 1)
+        self.assertEqual(apps, ["kandinsky-imagesr-2-0"])
+        self.assertEqual(parse_warm_containers("No active containers"), (0, []))
+
 if __name__ == "__main__":
     unittest.main()

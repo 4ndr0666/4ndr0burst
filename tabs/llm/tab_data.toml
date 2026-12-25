@@ -38,6 +38,21 @@ choices = ["chat", "one-shot"]
 help = "chat appends to rolling session_NNN.json (~$0.0001 prefill); one-shot sends a single turn."
 
 [[entries.params]]
+name = "preset"
+label = "Task Preset"
+kind = "choice"
+default = "general"
+choices = ["general", "audit-diff", "review-only", "refactor-diff", "vlm-prompt", "pr-summary"]
+help = "Presets from tabs/llm/presets.toml. audit-diff/refactor-diff auto-extract & verify git diff -u."
+
+[[entries.params]]
+name = "context_files"
+label = "Context Files"
+kind = "files"
+default = ""
+help = "Press [p] for fzf multi-select (Tab marks multiple) to attach local scripts/files to prompt."
+
+[[entries.params]]
 name = "prompt"
 label = "User Prompt"
 kind = "editor"
@@ -103,3 +118,10 @@ kind = "path"
 flag = "--output-dir"
 default = "~/qwen4/outputs"
 help = "Auto-incremented markdown outputs (_001, _002), never overwritten."
+
+[[entries.params]]
+name = "verify_cmd"
+label = "Verify Cmd"
+kind = "str"
+default = ""
+help = "Optional local command run after [a] applies a verified patch (e.g. node --check <file>)."

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from core.io_helpers import latest_or_new_session, write_transport_file
+from core.llm_workbench import compose_llm_payload, load_presets
 
 GPU_HOURLY_USD: dict[str, float] = {
     "L4": 0.80,
@@ -241,6 +242,14 @@ def build_command(
     # Check if chat_mode toggle disables session_file
     chat_mode = str(state.get("chat_mode", "chat"))
 
+    # Compose LLM preset + context files into effective prompt/system payloads when applicable
+    eff_prompt_override: str | None = None
+    eff_system_override: str | None = None
+    attached_files_count = 0
+    if entry.tab_id == "llm" and ("preset" in state or "context_files" in state):
+        presets = load_presets(entry.script.parent / "presets.toml")
+        eff_prompt_override, eff_system_override, attached_files_count, _ = compose_llm_payload(state, presets)
+
     for p in entry.params:
         val = state.get(p.name, p.default)
         if p.env_var:
@@ -255,17 +264,25 @@ def build_command(
             if bool(val):
                 cmd.append(p.flag)
         elif p.kind == "editor":
-            text = str(val or "").strip()
+            text = eff_prompt_override if eff_prompt_override is not None else str(val or "").strip()
             if text:
                 if materialize_files:
                     tf = write_transport_file(text, tag=f"{entry.entry_id}_{p.name}")
                     cmd.extend([p.flag, str(tf)])
                 else:
-                    cmd.extend([p.flag, f"<$EDITOR:{len(text)} chars>"])
+                    suffix = f"+{attached_files_count}f" if attached_files_count else ""
+                    cmd.extend([p.flag, f"<$EDITOR{suffix}:{len(text)} chars>"])
         elif p.kind == "system_editor":
-            text = str(val or "").strip()
+            text = eff_system_override if eff_system_override is not None else str(val or "").strip()
             if text:
-                if p.persist_path:
+                if eff_system_override is not None and eff_system_override != str(val or "").strip():
+                    # Preset injected system prompt: write to private transport file without clobbering user's persist_path
+                    if materialize_files:
+                        tf = write_transport_file(text, tag=f"{entry.entry_id}_{p.name}")
+                        cmd.extend([p.flag, str(tf)])
+                    else:
+                        cmd.extend([p.flag, f"<preset+sys:{len(text)} chars>"])
+                elif p.persist_path:
                     pfile = Path(p.persist_path).expanduser()
                     if materialize_files:
                         from core.io_helpers import atomic_write_text

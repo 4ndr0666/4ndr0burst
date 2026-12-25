@@ -169,6 +169,48 @@ def pick_path_with_fzf(
         if lister.poll() is None:
             lister.terminate()
 
+def pick_paths_with_fzf(
+    current_value: str = "",
+    *,
+    prompt_label: str = "FILES",
+) -> tuple[bool, str]:
+    """Launch fzf --multi styled with 3lectric6lass v1.2 tokens to select 1+ files (Tab marks multiple).
+
+    Returns (selected, comma_separated_paths).
+    """
+    fzf_bin = shutil.which("fzf")
+    if not fzf_bin:
+        return False, current_value
+
+    first_val = current_value.split(",")[0].strip() if current_value else ""
+    root = resolve_picker_root(first_val)
+    list_cmd = build_path_candidates_cmd(root, dirs_only=False)
+    fzf_cmd = [
+        fzf_bin,
+        "--multi",
+        "--height=100%",
+        "--layout=reverse",
+        "--border",
+        f"--prompt=Ψ {prompt_label} > ",
+        f"--header=Root: {root}  (Tab=toggle multi, Enter=confirm, Esc=cancel)",
+        "--color=bg:#080D11,bg+:#172229,fg:#C7D1D5,fg+:#15FFFF,hl:#15FFFF,hl+:#8FFFFF,pointer:#15FFFF,marker:#78B99A,border:#26343B,prompt:#15FFFF,header:#8D9AA0,info:#78B99A",
+    ]
+
+    lister = subprocess.Popen(list_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        picker = subprocess.Popen(fzf_cmd, stdin=lister.stdout, stdout=subprocess.PIPE, text=True)
+        if lister.stdout is not None:
+            lister.stdout.close()
+        out, _ = picker.communicate()
+        lister.wait()
+        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+        if picker.returncode == 0 and lines:
+            return True, ", ".join(lines)
+        return False, current_value
+    finally:
+        if lister.poll() is None:
+            lister.terminate()
+
 
 def write_transport_file(text: str, *, tag: str = "prompt") -> Path:
     """Persist multi-line prompt/system text to a private transport file for --prompt-file/--system-file."""

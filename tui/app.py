@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shlex
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,17 @@ from core.io_helpers import (
     open_file_in_editor,
     open_text_in_editor_scratch,
     pick_path_with_fzf,
+    pick_paths_with_fzf,
+)
+from core.llm_workbench import (
+    PatchCheckResult,
+    apply_verified_patch,
+    build_continuation_prompt,
+    compose_llm_payload,
+    estimate_preflight_tokens,
+    load_presets,
+    parse_warm_containers,
+    verify_and_save_patch,
 )
 from core.runner import AsyncProcessRunner
 from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, WORDMARK, build_prompt_toolkit_style_dict
@@ -48,14 +60,14 @@ def classify_console_line(line: str) -> str:
     stripped = line.lstrip()
     if stripped.startswith("> ") or stripped == ">":
         return "class:console.model"
-    if stripped.startswith(("[ERROR]", "Traceback", "ERR ", "RuntimeError", "TimeoutError")) or _FAIL_LINE_RE.match(
+    if stripped.startswith(("[ERROR]", "[VERIFY FAIL]", "Traceback", "ERR ", "RuntimeError", "TimeoutError")) or _FAIL_LINE_RE.match(
         stripped
     ):
         return "class:console.err"
-    if stripped.startswith(("[WARN]", "[CANCEL]", "[TIMEOUT]")):
+    if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CANCEL]", "[TIMEOUT]")):
         return "class:console.warn"
     if (
-        stripped.startswith(("[SAVED]", "Saved ", "--- DONE [OK]"))
+        stripped.startswith(("[SAVED]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "Saved ", "--- DONE [OK]"))
         or _OK_FILE_RE.match(stripped)
         or (stripped.startswith("Finished:") and "saved" in stripped.lower())
     ):
@@ -194,7 +206,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             self._dirs_only = PathCompleter(expanduser=True, only_directories=True)
 
         def get_completions(self, document: Any, complete_event: Any) -> Any:
-            if editing_param is None or editing_param.kind not in ("path", "session"):
+            if editing_param is None or editing_param.kind not in ("path", "session", "files"):
                 return
             comp = self._dirs_only if editing_param.name.endswith("_dir") else self._all_paths
             yield from comp.get_completions(document, complete_event)
@@ -215,8 +227,17 @@ def run_tui(tabs: list[TabSpec]) -> int:
     last_saved_file: str = ""
     last_saved_dir: str = ""
     last_yank_note: str = ""
+    last_patch_result: PatchCheckResult | None = None
+    warm_containers_count: int | None = None
     active_task: asyncio.Task[None] | None = None
     timer_task: asyncio.Task[None] | None = None
+    warm_poll_task: asyncio.Task[None] | None = None
+
+    llm_presets: dict[str, Any] = {}
+    for t in tabs:
+        if t.tab_id == "llm" and t.entries and t.entries[0].script is not None:
+            llm_presets = load_presets(t.entries[0].script.parent / "presets.toml")
+            break
 
     console_area = TextArea(
         text="4NDR0BURST console ready. Select a tab/model, tune parameters, press [r] to run.\n",
@@ -296,14 +317,23 @@ def run_tui(tabs: list[TabSpec]) -> int:
             state_badge = ("class:header.ok", f" [OK rc=0 | {cost_str}] ")
         else:
             state_badge = ("class:header.err", f" [ERR rc={last_rc}] ")
-        return [
+        warm_badge: tuple[str, str] | None = None
+        if warm_containers_count is not None:
+            if warm_containers_count > 0:
+                warm_badge = ("class:header.ok", f"● WARM({warm_containers_count}) │ ")
+            else:
+                warm_badge = ("class:header.meta", "○ COLD │ ")
+        parts: list[tuple[str, str]] = [
             ("class:header.glyph", f" {BRAND_GLYPH} "),
             ("class:header.wordmark", f"{WORDMARK} "),
             ("class:header.meta", f"// 3LECTRIC6LASS v{SPEC_VERSION}  │  "),
             ("class:header.meta", f"TAB: {current_tab().name}  │  "),
             ("class:header.meta", f"GPU: {gpu} ({rate})  │  "),
-            state_badge,
         ]
+        if warm_badge is not None:
+            parts.append(warm_badge)
+        parts.append(state_badge)
+        return parts
 
     def render_hud_strip() -> list[tuple[str, str]]:
         """Compact 1-line HUD shown when console is expanded so model + saved path stay visible."""
@@ -323,10 +353,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if last_yank_note:
             parts.append(("class:badge.ok", f" {last_yank_note} "))
             parts.append(("class:panel", " "))
+        if last_patch_result is not None and last_patch_result.ok:
+            parts.append(("class:badge.ok", " PATCH OK [a]=apply "))
+            parts.append(("class:panel", " "))
         if saved_path:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
         elif not last_yank_note:
-            parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim · [i] workbench"))
+            parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] nvim · [C] cont · [i] workbench"))
         return parts
 
     def render_tab_rail() -> list[tuple[str, str]]:
@@ -360,6 +393,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
             first = s.splitlines()[0]
             preview = first[:44] + ("..." if len(first) > 44 or "\n" in s else "")
             return f'"{preview}" ({len(s)}c)'
+        if p.kind == "files":
+            s = str(val or "").strip()
+            if not s:
+                return "<none — press [p] for fzf multi-select>"
+            items = [x.strip() for x in s.split(",") if x.strip()]
+            if len(items) == 1:
+                return items[0]
+            return f"{len(items)} files ({Path(items[0]).name}, ...)"
         s = str(val)
         return s if s else "<unset>"
 
@@ -406,6 +447,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
         for flag in e.flags:
             out.append(("class:badge.cold", f" {flag} "))
             out.append(("class:panel", " "))
+        if e.tab_id == "llm":
+            est = estimate_preflight_tokens(st, llm_presets)
+            tok_in = f"{est.input_tokens / 1000:.1f}K" if est.input_tokens >= 1000 else str(est.input_tokens)
+            tok_ctx = f"{est.ctx_size / 1000:.0f}K" if est.ctx_size >= 1000 else str(est.ctx_size)
+            tok_cls = "class:badge.ok" if est.status == "OK" else ("class:badge.warn" if est.status == "WARN" else "class:header.err")
+            files_tag = f" +{est.file_count}F" if est.file_count else ""
+            out.append((tok_cls, f" TOK:~{tok_in}/{tok_ctx} ({est.pct:.0f}%){files_tag} "))
+            out.append(("class:panel", " "))
         out.append(("class:panel", "\n CHECKS: "))
         for res in check_preconditions(e):
             if res.ok:
@@ -424,7 +473,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     def render_footer() -> list[tuple[str, str]]:
         if editing_param is not None:
-            if editing_param.kind in ("path", "session"):
+            if editing_param.kind in ("path", "session", "files"):
                 parts = [
                     ("class:footer.key.primary", " Tab "),
                     ("class:footer", " autocomplete  "),
@@ -467,11 +516,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
             ("class:footer.key", " p "),
             ("class:footer", " pick path  "),
             ("class:footer.key", " e/s/u "),
-            ("class:footer", " $EDITOR/sys/clr  "),
+            ("class:footer", " edit  "),
+            ("class:footer.key", " C "),
+            ("class:footer", " cont  "),
+            ("class:footer.key", " a "),
+            ("class:footer", " apply  "),
             ("class:footer.key", " z "),
-            ("class:footer", " zoom HUD  "),
-            ("class:footer.key", " f/PgUp/Dn "),
-            ("class:footer", " scroll  "),
+            ("class:footer", " zoom  "),
             ("class:footer.key.primary", " r "),
             ("class:footer", " RUN  "),
             ("class:footer.key.danger", " x "),
@@ -523,7 +574,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
                                 f" Edit {editing_param.label} (Tab=complete"
                                 + (", Ctrl-F=fzf" if has_fzf() else "")
                                 + ", Enter=save, Esc=cancel):"
-                                if editing_param and editing_param.kind in ("path", "session")
+                                if editing_param and editing_param.kind in ("path", "session", "files")
                                 else f" Edit {editing_param.label if editing_param else ''} (Enter=save, Esc=cancel):"
                             )
                         ),
@@ -781,7 +832,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         edit_buffer.text = str(st.get(param.name, ""))
         edit_buffer.cursor_position = len(edit_buffer.text)
         app.layout.focus(edit_buffer)
-        if param.kind in ("path", "session"):
+        if param.kind in ("path", "session", "files"):
             edit_buffer.start_completion(select_first=False)
 
     def _open_path_picker(app: Any, param: ParamSpec) -> None:
@@ -796,11 +847,17 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
         def _do_pick() -> None:
             nonlocal editing_param
-            picked, selected = pick_path_with_fzf(
-                cur_val,
-                dirs_only=dirs_only,
-                prompt_label=param.label.upper(),
-            )
+            if param.kind == "files":
+                picked, selected = pick_paths_with_fzf(
+                    cur_val,
+                    prompt_label=param.label.upper(),
+                )
+            else:
+                picked, selected = pick_path_with_fzf(
+                    cur_val,
+                    dirs_only=dirs_only,
+                    prompt_label=param.label.upper(),
+                )
             if picked:
                 st[param.name] = selected
                 append_console(f"[PATH] {param.label} -> {selected}")
@@ -825,17 +882,17 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("c-f", filter=is_editing)
     def _inline_open_fzf(event: Any) -> None:
-        if editing_param is not None and editing_param.kind in ("path", "session"):
+        if editing_param is not None and editing_param.kind in ("path", "session", "files"):
             _open_path_picker(event.app, editing_param)
 
     @kb.add("p", filter=not_editing)
     def _quick_path_picker(event: Any) -> None:
         sel = current_param()
-        if sel is not None and sel.kind in ("path", "session"):
+        if sel is not None and sel.kind in ("path", "session", "files"):
             _open_path_picker(event.app, sel)
             return
         for param in current_entry().params:
-            if param.kind in ("path", "session"):
+            if param.kind in ("path", "session", "files"):
                 _open_path_picker(event.app, param)
                 return
         append_console("[INFO] Active model has no file/directory path field.")
@@ -937,10 +994,66 @@ def run_tui(tabs: list[TabSpec]) -> int:
         doc = console_area.buffer.document
         console_area.buffer.set_document(type(doc)(text="", cursor_position=0), bypass_readonly=True)
 
+    @kb.add("C", filter=not_editing)
+    def _continue_llm_output(event: Any) -> None:
+        nonlocal console_expanded
+        e = current_entry()
+        if e.tab_id != "llm":
+            append_console("[INFO] [C] Continue is available on the LLM tab.")
+            return
+        st = current_state()
+        saved = format_saved_path(last_saved_file, last_saved_dir)
+        saved_p = Path(saved).expanduser() if saved else None
+        cont_prompt = build_continuation_prompt(saved_p, console_text=console_area.buffer.text)
+        st["prompt"] = cont_prompt
+        console_expanded = False
+        _set_console_focus(event.app, False)
+        append_console("[CONTINUE] Anchored continuation prompt loaded on active session — press [r] to run or [e] to edit.")
+
+    @kb.add("a", filter=not_editing)
+    def _apply_verified_patch(event: Any) -> None:
+        if last_patch_result is None or not last_patch_result.patch_path:
+            append_console("[INFO] No extracted .patch available to apply yet.")
+            return
+        if not last_patch_result.ok:
+            append_console(f"[PATCH WARN] Last patch failed dry-run ({last_patch_result.detail}). Press [e] to inspect.")
+            return
+        st = current_state()
+        verify_cmd = str(st.get("verify_cmd", "") or "").strip()
+        app = event.app
+
+        async def _do_apply() -> None:
+            ok, msg = await asyncio.to_thread(apply_verified_patch, last_patch_result)
+            if ok:
+                append_console(f"[PATCH APPLIED] {msg}")
+                if verify_cmd:
+                    append_console(f"$ {verify_cmd}")
+                    cwd = str(last_patch_result.repo_root or Path.cwd())
+                    proc = await asyncio.create_subprocess_shell(
+                        verify_cmd,
+                        cwd=cwd,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    out_bytes, _ = await proc.communicate()
+                    for ln in out_bytes.decode("utf-8", errors="replace").splitlines():
+                        if ln.strip():
+                            append_console(ln)
+                    if proc.returncode == 0:
+                        append_console(f"[VERIFY PASS] {verify_cmd}")
+                    else:
+                        append_console(f"[VERIFY FAIL] rc={proc.returncode}: {verify_cmd}")
+            else:
+                append_console(f"[ERROR] {msg}")
+            app.invalidate()
+
+        asyncio.create_task(_do_apply())
+
     @kb.add("r", filter=not_editing)
     def _run_active(event: Any) -> None:
         nonlocal active_task, timer_task, run_started_at, last_cost_usd, last_rc
-        nonlocal op_stage, last_saved_file, last_saved_dir, console_expanded
+        nonlocal op_stage, last_saved_file, last_saved_dir, console_expanded, last_patch_result
         if runner.is_running:
             append_console("[WARN] Job already running. Press [x] to cancel first.")
             return
@@ -951,6 +1064,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         last_rc = None
         last_saved_file = ""
         last_saved_dir = ""
+        last_patch_result = None
         op_stage = "DISPATCHING"
         # Auto-expand HUD console and focus it for immediate scroll/read visibility
         console_expanded = True
@@ -989,6 +1103,22 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 saved_path = format_saved_path(last_saved_file, last_saved_dir)
                 if saved_path:
                     append_console(f"[SAVED] Output written to: {saved_path}")
+                if res.returncode == 0 and entry.tab_id == "llm" and saved_path:
+                    preset_id = str(st.get("preset", "general"))
+                    preset_obj = llm_presets.get(preset_id)
+                    if preset_obj is not None and preset_obj.expects_diff:
+                        _, _, _, repo_root = compose_llm_payload(st, llm_presets)
+                        pcheck = await asyncio.to_thread(
+                            verify_and_save_patch, Path(saved_path), repo_root=repo_root
+                        )
+                        last_patch_result = pcheck
+                        if pcheck.ok:
+                            append_console(f"[PATCH OK] {pcheck.detail} -> {pcheck.patch_path}")
+                            append_console(f"[PATCH OK] Press [a] to apply, or run: {pcheck.apply_cmd}")
+                        else:
+                            append_console(f"[PATCH WARN] {pcheck.detail}")
+                            if pcheck.patch_path:
+                                append_console(f"[PATCH WARN] Saved raw patch -> {pcheck.patch_path} (press [e] to inspect)")
                 append_console(f"--- DONE [{tag}] {res.elapsed_s:.1f}s{cost_note} ---")
                 op_stage = tag
             except Exception as exc:
@@ -1017,6 +1147,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
     @kb.add("c-c")
     def _quit(event: Any) -> None:
         async def _shutdown() -> None:
+            if warm_poll_task is not None:
+                warm_poll_task.cancel()
             if runner.is_running:
                 await runner.cancel()
             event.app.exit(result=0)
@@ -1032,5 +1164,38 @@ def run_tui(tabs: list[TabSpec]) -> int:
         full_screen=True,
         mouse_support=True,
     )
+    async def _poll_warm_containers() -> None:
+        nonlocal warm_containers_count
+        modal_bin = shutil.which("modal")
+        if not modal_bin:
+            return
+        while True:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    modal_bin,
+                    "container",
+                    "list",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=6.0)
+                if proc.returncode == 0:
+                    cnt, _ = parse_warm_containers(out_bytes.decode("utf-8", errors="replace"))
+                    if cnt != warm_containers_count:
+                        warm_containers_count = cnt
+                        app.invalidate()
+            except Exception:
+                pass
+            await asyncio.sleep(30.0)
+
+    def _on_pre_run() -> None:
+        nonlocal warm_poll_task
+        try:
+            loop = asyncio.get_running_loop()
+            warm_poll_task = loop.create_task(_poll_warm_containers())
+        except RuntimeError:
+            pass
+
     app_ref[0] = app
-    return int(app.run() or 0)
+    return int(app.run(pre_run=_on_pre_run) or 0)
