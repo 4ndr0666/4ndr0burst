@@ -6,13 +6,40 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish Release
+  verify:
+    name: Verify Release Tag
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify
+        run: |
+          python3 -m compileall -q .
+          python3 -m unittest discover -s tests -v
+          python3 4ndr0burst.py --list
+          python3 4ndr0burst.py --check
+
+  publish:
+    name: Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout tag
         uses: actions/checkout@v7
@@ -24,13 +51,25 @@ jobs:
           sha256sum "4ndr0burst-${TAG}.tar.gz" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "${TAG}" \
-            "4ndr0burst-${TAG}.tar.gz" \
-            "SHA256SUMS.txt" \
-            --title "4ndr0burst ${TAG}" \
-            --generate-notes
+          EXTRA_ARGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "4ndr0burst-${TAG}.tar.gz" \
+              "SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "4ndr0burst-${TAG}.tar.gz" \
+              "SHA256SUMS.txt" \
+              --title "4ndr0burst ${TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi

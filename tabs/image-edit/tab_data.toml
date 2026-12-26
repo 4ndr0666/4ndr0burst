@@ -5,7 +5,7 @@ description = "2K high-detail image editor (FireRed-Image-Edit-1.1 + Qwen-Image-
 kind = "modal"
 script = "modal_firered_edit.py"
 default_gpu = "L40S"
-gpu_choices = ["L40S", "A100-40GB", "A100-80GB", "L4", "A10G"]
+gpu_choices = ["L40S", "A100-40GB", "A100-80GB"]
 scaledown_s = 20
 offload_note = "Step-0 TE->CPU"
 flags = ["2K-DETAIL", "NON-DESTRUCTIVE"]
@@ -17,8 +17,8 @@ label = "GPU Tier"
 kind = "choice"
 env_var = "MODAL_GPU"
 default = "L40S"
-choices = ["L40S", "A100-40GB", "A100-80GB", "L4", "A10G"]
-help = "L40S ($1.99/hr, 48GB) recommended for 2K edits."
+choices = ["L40S", "A100-40GB", "A100-80GB"]
+help = "L40S ($1.99/hr, 48GB) recommended for 2K edits (requires >=40GB VRAM for step-0)."
 
 [[entries.params]]
 name = "input_path"

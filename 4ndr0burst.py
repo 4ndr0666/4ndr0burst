@@ -9,13 +9,14 @@ from __future__ import annotations
 import argparse
 import shlex
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.catalog import (  # noqa: E402
+from core.catalog import (
     build_command,
     check_preconditions,
     initial_state_for_entry,
@@ -37,13 +38,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    tabs = load_catalog(args.tabs_dir)
+    try:
+        tabs = load_catalog(args.tabs_dir)
+    except (FileNotFoundError, ValueError, tomllib.TOMLDecodeError, OSError) as exc:
+        print(f"[4ndr0burst] Catalog error: {exc}", file=sys.stderr)
+        return 1
 
     if args.list:
         for t in tabs:
             print(f"[{t.tab_id}] {t.name} — {t.description}")
             for e in t.entries:
-                print(f"  - {t.tab_id}/{e.entry_id:<18} gpu={e.default_gpu:<9} scale0={e.scaledown_s}s  {e.name}")
+                full_id = f"{t.tab_id}/{e.entry_id}"
+                print(f"  - {full_id:<28} gpu={e.default_gpu:<9} scale0={e.scaledown_s}s  {e.name}")
         return 0
 
     if args.check:

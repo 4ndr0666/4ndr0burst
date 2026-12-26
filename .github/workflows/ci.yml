@@ -16,9 +16,13 @@ concurrency:
 
 jobs:
   verify:
-    name: Build & Verify
+    name: Build & Verify (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -26,9 +30,15 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Verify
         run: |
           python3 -m compileall -q .
-          if [ -d tests ]; then python3 -m unittest discover -s tests; fi
+          python3 -m unittest discover -s tests -v
+          python3 4ndr0burst.py --list
+          python3 4ndr0burst.py --check
+          python3 4ndr0burst.py --preview llm/qwen4-abliterated
+          python3 4ndr0burst.py --preview image-edit/firered-edit
+          python3 4ndr0burst.py --preview upscale/kandinsky-sr
+          python3 4ndr0burst.py --preview ops/modal-containers

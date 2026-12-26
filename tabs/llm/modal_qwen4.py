@@ -15,14 +15,18 @@ Source repo (David Ondrej xvBzC-o7LcA @ 15:53, Apache-2.0):
 
 import hashlib
 import json
+import math
 import os
 import queue
 import re
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any, cast
 
 import modal
 
@@ -34,6 +38,7 @@ CACHE_DIR = "/cache/hf"
 GGUF_DIR = f"{CACHE_DIR}/gguf"
 DEFAULT_OUT_DIR = str(Path.home() / "qwen4" / "outputs")
 LOCAL_WORKER_PORT = 8089
+VALID_REASONING = ("off", "on")
 
 # Verified against davidondrej/Qwen4-35B-A3B-Cloudroom-GGUF SHA256SUMS.txt
 QUANT_SPECS: dict[str, dict[str, str]] = {
@@ -56,9 +61,10 @@ QUANT_SPECS: dict[str, dict[str, str]] = {
 }
 
 # Cheapest -> priciest Modal GPU order; L4 (24 GB, ~$0.80/hr) runs 2bit/3bit/4bit via PLE host offload
-_gpu_env = os.environ.get("MODAL_GPU", "L4,L40S,A100-40GB,A100-80GB")
-GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()]
-GPU_TYPE = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
+DEFAULT_GPU_FALLBACK = "L4,L40S,A100-40GB,A100-80GB"
+_gpu_env = os.environ.get("MODAL_GPU") or DEFAULT_GPU_FALLBACK
+GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()] or DEFAULT_GPU_FALLBACK.split(",")
+GPU_TYPE: str | list[str] = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
 
 app = modal.App(APP_NAME)
 hf_cache_vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -123,7 +129,7 @@ def _detect_gpu_info() -> tuple[str, float]:
         ).strip()
         name_s, mem_s = [p.strip() for p in out.splitlines()[0].split(",", 1)]
         return name_s, float(mem_s) / 1024.0
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return "GPU", 0.0
 
 
@@ -135,9 +141,7 @@ def _should_offload_ple(quant: str, vram_gb: float) -> bool:
         return True
     if quant == "4bit" and vram_gb < 42.0:  # A100-40GB
         return True
-    if quant == "8bit" and vram_gb < 70.0:  # L40S (48 GB) / A100-40GB
-        return True
-    return False
+    return quant == "8bit" and vram_gb < 70.0  # L40S (48 GB) / A100-40GB
 
 
 def _build_llama_cmd(
@@ -190,12 +194,16 @@ def _ensure_gguf(quant: str, verify_hash: bool = True) -> Path:
     Path(GGUF_DIR).mkdir(parents=True, exist_ok=True)
     model_path = Path(GGUF_DIR) / filename
 
-    if not model_path.is_file():
+    is_cached = model_path.is_file() and model_path.stat().st_size > 0
+    if not is_cached:
+        if model_path.is_file():
+            model_path.unlink(missing_ok=True)
         print(f"[worker] Downloading {MODEL_REPO}/{filename} ...", flush=True)
         hf_hub_download(repo_id=MODEL_REPO, filename=filename, local_dir=GGUF_DIR)
         if verify_hash:
             actual = _sha256_file(model_path)
             if actual != expected_sha:
+                model_path.unlink(missing_ok=True)
                 raise RuntimeError(
                     f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual}"
                 )
@@ -229,10 +237,28 @@ def _wait_for_server(
             with urllib.request.urlopen(url, timeout=2) as resp:
                 if resp.status == 200:
                     return
-        except Exception:
+        except (urllib.error.URLError, OSError, TimeoutError):
             time.sleep(1.0)
     tail = _tail_log(log_path)
     raise TimeoutError(f"llama-server not ready after {timeout_s}s:\n{tail}")
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    """Write UTF-8 text atomically via mkstemp + fsync + os.replace, cleaning up on error."""
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        return target
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _sanitize_stem(text: str, max_len: int = 40) -> str:
@@ -296,7 +322,7 @@ class Qwen4Worker:
         model_path = _ensure_gguf(self.quant)
         self.base_url = f"http://127.0.0.1:{LOCAL_WORKER_PORT}"
         self.log_path = Path("/tmp/llama-server-worker.log")
-        self._log_fh = self.log_path.open("w", encoding="utf-8")
+        self._log_fh: Any = self.log_path.open("w", encoding="utf-8")
 
         ple_offload = _should_offload_ple(self.quant, self.vram_gb)
         cmd = _build_llama_cmd(
@@ -312,13 +338,17 @@ class Qwen4Worker:
             f", quant={self.quant}, ctx={self.ctx_size}, ple_cpu={ple_offload})...",
             flush=True,
         )
-        self.server_proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=self._log_fh,
-            stderr=subprocess.STDOUT,
-        )
-        _wait_for_server(f"{self.base_url}/health", self.server_proc, self.log_path)
+        try:
+            self.server_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+            )
+            _wait_for_server(f"{self.base_url}/health", self.server_proc, self.log_path)
+        except Exception:
+            self.stop_server()
+            raise
         print("[worker] llama-server ready.", flush=True)
 
     @modal.exit()
@@ -333,6 +363,7 @@ class Qwen4Worker:
         fh = getattr(self, "_log_fh", None)
         if fh is not None:
             fh.close()
+            self._log_fh = None
 
     @modal.method()
     def stream_chat(
@@ -345,7 +376,7 @@ class Qwen4Worker:
     ) -> tuple[str, float]:
         """Stream token deltas over modal.Queue; final event is ('__DONE__', summary, est_usd)."""
         t0 = time.perf_counter()
-        payload: dict = {
+        payload: dict[str, Any] = {
             "model": MODEL_ALIAS,
             "messages": messages,
             "temperature": temperature,
@@ -368,6 +399,7 @@ class Qwen4Worker:
         comp_tokens = 0
         pending: list[str] = []
         last_flush = time.perf_counter()
+        in_thinking = False
 
         def _flush_pending() -> None:
             nonlocal last_flush
@@ -375,6 +407,17 @@ class Qwen4Worker:
                 stream_q.put(("tok", "".join(pending), 0.0))
                 pending.clear()
                 last_flush = time.perf_counter()
+
+        def _emit_piece(piece: str) -> None:
+            nonlocal comp_tokens
+            comp_tokens = max(comp_tokens, 1)
+            pending.append(piece)
+            if (
+                "\n" in piece
+                or sum(len(x) for x in pending) >= 24
+                or (time.perf_counter() - last_flush) >= 0.05
+            ):
+                _flush_pending()
 
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
@@ -395,18 +438,26 @@ class Qwen4Worker:
                     choices = chunk.get("choices") or []
                     if choices:
                         delta = choices[0].get("delta") or {}
-                        piece = delta.get("content") or ""
-                        if piece:
-                            comp_tokens = max(comp_tokens, 1)
-                            pending.append(piece)
-                            if (
-                                "\n" in piece
-                                or sum(len(x) for x in pending) >= 24
-                                or (time.perf_counter() - last_flush) >= 0.05
-                            ):
-                                _flush_pending()
+                        reason_piece = delta.get("reasoning_content") or ""
+                        if reason_piece:
+                            if not in_thinking:
+                                pending.append("<think>\n")
+                                in_thinking = True
+                            _emit_piece(reason_piece)
+                        content_piece = delta.get("content") or ""
+                        if content_piece:
+                            if in_thinking:
+                                pending.append("\n</think>\n\n")
+                                in_thinking = False
+                            _emit_piece(content_piece)
+            if in_thinking:
+                pending.append("\n</think>\n")
+                in_thinking = False
             _flush_pending()
         except urllib.error.HTTPError as exc:
+            if in_thinking:
+                pending.append("\n</think>\n")
+                in_thinking = False
             _flush_pending()
             err_text = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"llama-server HTTP {exc.code}: {err_text}") from exc
@@ -438,33 +489,58 @@ def main(
     ctx_size: int = 65536,
 ) -> None:
     """Stream one prompt, a rolling chat session, or a batch manifest on a warm Modal GPU."""
+    if quant not in QUANT_SPECS:
+        print(f"Invalid --quant '{quant}'. Valid: {', '.join(QUANT_SPECS)}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if reasoning not in VALID_REASONING:
+        print(f"Invalid --reasoning '{reasoning}'. Valid: {', '.join(VALID_REASONING)}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0):
+        print(f"Invalid --temperature '{temperature}'. Valid range: 0.0 to 2.0.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if not (1 <= max_tokens <= 131072):
+        print(f"Invalid --max-tokens '{max_tokens}'. Valid range: 1 to 131072.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if not (1024 <= ctx_size <= 1048576):
+        print(f"Invalid --ctx-size '{ctx_size}'. Valid range: 1024 to 1048576.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+
     eff_system = system
     if system_file:
         spath = Path(system_file).expanduser()
-        if spath.is_file():
-            eff_system = spath.read_text(encoding="utf-8").strip()
+        if not spath.is_file():
+            print(f"Error: --system-file not found: {spath}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        eff_system = spath.read_text(encoding="utf-8").strip()
 
     prompts: list[tuple[str, str]] = []
     if manifest:
         mpath = Path(manifest).expanduser()
+        if not mpath.is_file():
+            print(f"Error: --manifest not found: {mpath}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
         raw = mpath.read_text(encoding="utf-8")
         chunks = [c.strip() for c in re.split(r"\n-{3,}\n", raw) if c.strip()]
         for i, chunk in enumerate(chunks, start=1):
             prompts.append((f"{mpath.stem}_{i:02d}", chunk))
+        if not prompts:
+            print(f"Error: --manifest '{mpath}' contains no prompts.", file=sys.stderr, flush=True)
+            raise SystemExit(2)
     elif prompt_file:
         pf = Path(prompt_file).expanduser()
+        if not pf.is_file():
+            print(f"Error: --prompt-file not found: {pf}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
         text = pf.read_text(encoding="utf-8").strip()
-        if text:
-            prompts.append((text[:32], text))
+        if not text:
+            print(f"Error: --prompt-file '{pf}' is empty.", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        prompts.append((text[:32], text))
     elif prompt.strip():
         prompts.append((prompt[:32], prompt.strip()))
     else:
-        print("Provide --prompt, --prompt-file, or --manifest.", flush=True)
-        return
-
-    if quant not in QUANT_SPECS:
-        print(f"Invalid --quant '{quant}'. Valid: {', '.join(QUANT_SPECS)}", flush=True)
-        return
+        print("Provide --prompt, --prompt-file, or --manifest.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
     history: list[dict[str, str]] = []
     sess_path: Path | None = None
@@ -473,14 +549,27 @@ def main(
         if sess_path.is_file():
             try:
                 loaded = json.loads(sess_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    history = loaded
-            except json.JSONDecodeError:
-                history = []
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"Error: corrupt or unreadable --session-file '{sess_path}': {exc}. "
+                    "Refusing to overwrite; fix or rotate to a new session.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise SystemExit(2) from exc
+            if not isinstance(loaded, list):
+                print(
+                    f"Error: invalid --session-file '{sess_path}': expected a JSON list. "
+                    "Refusing to overwrite; fix or rotate to a new session.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise SystemExit(2)
+            history = loaded
 
     out_root = Path(output_dir).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
-    worker = Qwen4Worker(quant=quant, ctx_size=ctx_size)
+    worker = cast(Any, Qwen4Worker)(quant=quant, ctx_size=ctx_size)
 
     total = len(prompts)
     done = 0
@@ -501,6 +590,27 @@ def main(
         line_buf = ""
         summary = ""
         est_usd = 0.0
+
+        def _consume_event(
+            kind: str,
+            payload_str: str,
+            cost: float,
+            out_pieces: list[str] = pieces,
+        ) -> bool:
+            nonlocal line_buf, summary, est_usd
+            if kind == "tok":
+                out_pieces.append(payload_str)
+                line_buf += payload_str
+                while "\n" in line_buf:
+                    out_line, line_buf = line_buf.split("\n", 1)
+                    print(f"> {out_line}", flush=True)
+                return False
+            if kind == "__DONE__":
+                summary = payload_str
+                est_usd = cost
+                return True
+            return False
+
         try:
             with modal.Queue.ephemeral() as stream_q:
                 call = worker.stream_chat.spawn(
@@ -516,18 +626,16 @@ def main(
                     except queue.Empty:
                         try:
                             summary, est_usd = call.get(timeout=0)
-                            break
                         except TimeoutError:
                             continue
-                    if kind == "tok":
-                        pieces.append(payload_str)
-                        line_buf += payload_str
-                        while "\n" in line_buf:
-                            out_line, line_buf = line_buf.split("\n", 1)
-                            print(f"> {out_line}", flush=True)
-                    elif kind == "__DONE__":
-                        summary = payload_str
-                        est_usd = cost
+                        while True:
+                            try:
+                                dkind, dpayload, dcost = stream_q.get(timeout=0)
+                            except queue.Empty:
+                                break
+                            _consume_event(dkind, dpayload, dcost)
+                        break
+                    if _consume_event(kind, payload_str, cost):
                         break
                 call.get()
             if line_buf.strip():
@@ -535,22 +643,17 @@ def main(
 
             reply = "".join(pieces).strip()
             doc = f"# Prompt\n\n{text}\n\n## Response ({summary})\n\n{reply}\n"
-            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
-            tmp_out.write_text(doc, encoding="utf-8")
-            os.replace(tmp_out, out_path)
+            _atomic_write_text(out_path, doc)
 
             if sess_path is not None:
                 history.append({"role": "user", "content": text})
                 history.append({"role": "assistant", "content": reply})
-                sess_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_s = sess_path.with_name(f".{sess_path.name}.tmp")
-                tmp_s.write_text(json.dumps(history, indent=2), encoding="utf-8")
-                os.replace(tmp_s, sess_path)
+                _atomic_write_text(sess_path, json.dumps(history, indent=2))
 
             done += 1
             total_usd += est_usd
             print(f"[{idx}/{total}] OK: {out_path.name} ({summary})", flush=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             failed += 1
             print(f"[{idx}/{total}] FAIL: {exc}", flush=True)
 

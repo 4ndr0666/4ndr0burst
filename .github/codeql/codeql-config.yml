@@ -1,8 +1,6 @@
 name: "4ndr0burst CodeQL Config"
 
 paths-ignore:
-  - dist
-  - vendor
-  - kernel
-  - build
-  - target
+  - .venv
+  - venv
+  - "**/__pycache__"

@@ -6,16 +6,19 @@ Zero third-party dependencies (pure Python stdlib asyncio + subprocess).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import shutil
 import signal
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Awaitable, Callable
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\r")
+ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 COST_RE = re.compile(r"\$([0-9]+\.[0-9]{2,6})")
+STREAM_READER_LIMIT = 4 * 1024 * 1024
+_COST_TELEMETRY_MARKERS = ("est", "cost", "compute", "~$")
 
 
 def strip_ansi(line: str) -> str:
@@ -25,7 +28,10 @@ def strip_ansi(line: str) -> str:
 
 def extract_cost_usd(line: str) -> float | None:
     """Parse a USD dollar figure from a Modal runner telemetry line if present."""
-    if "est" not in line.lower() and "cost" not in line.lower() and "$" not in line:
+    if line.lstrip().startswith(">"):
+        return None
+    low = line.lower()
+    if not any(marker in low for marker in _COST_TELEMETRY_MARKERS):
         return None
     m = COST_RE.search(line)
     if not m:
@@ -68,31 +74,38 @@ class AsyncProcessRunner:
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @staticmethod
+    async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+        """Terminate a subprocess group cleanly (SIGTERM -> SIGKILL fallback)."""
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                proc.kill()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
     async def cancel(self) -> bool:
         """Terminate the active subprocess group cleanly (SIGTERM -> SIGKILL fallback)."""
         proc = self._proc
         if proc is None or proc.returncode is not None:
             return False
         self._cancelled = True
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                proc.kill()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
+        await self._terminate_proc(proc)
         return True
 
     async def run(
@@ -112,21 +125,26 @@ class AsyncProcessRunner:
         last_cost: float | None = None
         env = build_clean_env(extra_env)
 
-        self._proc = await asyncio.create_subprocess_exec(
+        proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,
             start_new_session=True,
+            limit=STREAM_READER_LIMIT,
         )
-        assert self._proc.stdout is not None
+        self._proc = proc
+        stdout = proc.stdout
+        if stdout is None:
+            await self._terminate_proc(proc)
+            self._proc = None
+            raise RuntimeError("Subprocess stdout pipe unavailable.")
 
         async def _pump() -> None:
             nonlocal last_cost
-            assert self._proc is not None and self._proc.stdout is not None
             while True:
-                raw = await self._proc.stdout.readline()
+                raw = await stdout.readline()
                 if not raw:
                     break
                 text = strip_ansi(raw.decode("utf-8", errors="replace"))
@@ -136,7 +154,7 @@ class AsyncProcessRunner:
                 if parsed is not None:
                     last_cost = parsed
                 res = on_line(text)
-                if asyncio.iscoroutine(res):
+                if inspect.isawaitable(res):
                     await res
 
         try:
@@ -144,14 +162,26 @@ class AsyncProcessRunner:
                 await asyncio.wait_for(_pump(), timeout=timeout_s)
             else:
                 await _pump()
-            rc = await self._proc.wait()
-        except asyncio.TimeoutError:
+            rc = await proc.wait()
+        except TimeoutError:
             await self.cancel()
             res = on_line(f"[TIMEOUT] Process exceeded {timeout_s:.0f}s and was terminated.")
-            if asyncio.iscoroutine(res):
+            if inspect.isawaitable(res):
                 await res
             rc = -15
         finally:
+            if proc.returncode is None:
+                try:
+                    await self._terminate_proc(proc)
+                except asyncio.CancelledError:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    raise
             self._proc = None
 
         return RunResult(
