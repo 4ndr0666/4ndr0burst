@@ -867,12 +867,20 @@ def cast_any(obj: Any) -> Any:
 
 
 def _load_modal_script(module_name: str, rel_path: str, modal_stub: types.ModuleType) -> types.ModuleType:
-    with mock.patch.dict(sys.modules, {"modal": modal_stub}):
+    sentinel = object()
+    prev_modal = sys.modules.get("modal", sentinel)
+    sys.modules["modal"] = modal_stub
+    try:
         spec = importlib.util.spec_from_file_location(module_name, ROOT / rel_path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         return mod
+    finally:
+        if prev_modal is sentinel:
+            sys.modules.pop("modal", None)
+        else:
+            sys.modules["modal"] = cast_any(prev_modal)
 
 
 class TestCLIEntrypoint(unittest.TestCase):
@@ -1712,7 +1720,7 @@ class TestModalWorkers(unittest.TestCase):
                 return None
 
         sq = cast_any(modal_stub).Queue()
-        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+        with mock.patch.object(q4.urllib.request, "urlopen", return_value=_FakeResp()):
             summary, cost = worker.stream_chat([{"role": "user", "content": "hi"}], sq, reasoning="on")
         streamed = "".join(payload for kind, payload, _ in sq.items if kind == "tok")
         self.assertEqual(streamed, "<think>\nthought 1 thought 2\n</think>\n\nanswer")
