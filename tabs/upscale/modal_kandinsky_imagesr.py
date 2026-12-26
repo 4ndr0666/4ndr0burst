@@ -6,7 +6,7 @@ warm Modal GPU container, saving lossless PNG outputs directly to your local
 machine with standardized auto-incrementing names (_001.png, _002.png, ...).
 
 Cost-optimized defaults (4ndr0neering-v12 audit):
-  - GPU fallback order: L4 ($0.80/hr, 24 GB) -> A10G ($1.10/hr) -> L40S ($1.99/hr) -> A100-40GB ($2.19/hr)
+  - GPU fallback order: L4 ($0.74/hr, 24 GB) -> A10G ($1.10/hr) -> L40S ($1.99/hr) -> A100-40GB ($2.19/hr)
     (Kandinsky-ImageSR-2.0 BF16 peaks at ~9.35 GiB VRAM at x4, fitting resident on L4)
   - scaledown_window=20s (cuts idle tail by 67% vs 60s)
   - Snapshot-verified HF Volume cache check + HF_XET_HIGH_PERFORMANCE=1 + TF32
@@ -69,7 +69,7 @@ def _gpu_rate_per_sec(gpu_name: str) -> float:
     if "L40S" in u:
         gpu_hr = 1.99
     elif "L4" in u:
-        gpu_hr = 0.80
+        gpu_hr = 0.74
     elif "A100" in u and "80" in u:
         gpu_hr = 2.69
     elif "A100" in u:
@@ -126,7 +126,7 @@ class KandinskyImageSRWorker:
         )
         was_cached = snap_dir.is_dir() and any(snap_dir.iterdir())
         print(
-            f"[worker] Loading {MODEL_ID} on {self.gpu_name} (cached={was_cached})...",
+            f"[WORKER] Loading {MODEL_ID} on {self.gpu_name} (cached={was_cached})...",
             flush=True,
         )
 
@@ -136,9 +136,9 @@ class KandinskyImageSRWorker:
         ).to(device)
 
         if not was_cached:
-            print("[worker] Committing weights to Modal Volume...", flush=True)
+            print("[WORKER] Committing weights to Modal Volume...", flush=True)
             hf_cache_vol.commit()
-        print(f"[worker] Model ready on {device.upper()}.", flush=True)
+        print(f"[WORKER] Model ready on {device.upper()}.", flush=True)
 
     @modal.method()
     def upscale_bytes(
@@ -308,8 +308,9 @@ def main(
     failed = 0
     total_usd = 0.0
 
+    img_label = f"{total} image" if total == 1 else f"{total} images"
     print(
-        f"Batch: {total} image(s) | scale=x{scale} | creativity={creativity} | out={out_root.resolve()}",
+        f"Batch: {img_label} | scale=x{scale} | creativity={creativity} | out={out_root.resolve()}",
         flush=True,
     )
 

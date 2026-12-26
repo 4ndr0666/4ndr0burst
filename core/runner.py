@@ -17,8 +17,15 @@ from dataclasses import dataclass
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 COST_RE = re.compile(r"\$([0-9]+\.[0-9]{2,6})")
+ASSISTANT_STREAM_PREFIX = "\x1e"
 STREAM_READER_LIMIT = 4 * 1024 * 1024
 _COST_TELEMETRY_MARKERS = ("est", "cost", "compute", "~$")
+
+
+@dataclass(frozen=True)
+class StreamLine:
+    text: str
+    is_assistant: bool
 
 
 def strip_ansi(line: str) -> str:
@@ -26,9 +33,25 @@ def strip_ansi(line: str) -> str:
     return ANSI_RE.sub("", line).rstrip("\n")
 
 
-def extract_cost_usd(line: str) -> float | None:
+def parse_stream_line(raw: str) -> StreamLine:
+    """Strip ANSI escapes and split any leading assistant-stream RS sentinel."""
+    cleaned = strip_ansi(raw)
+    if cleaned.startswith(ASSISTANT_STREAM_PREFIX):
+        return StreamLine(
+            text=cleaned[len(ASSISTANT_STREAM_PREFIX) :].replace(ASSISTANT_STREAM_PREFIX, ""),
+            is_assistant=True,
+        )
+    return StreamLine(text=cleaned.replace(ASSISTANT_STREAM_PREFIX, ""), is_assistant=False)
+
+
+def extract_cost_usd(line: str, *, is_assistant: bool | None = None) -> float | None:
     """Parse a USD dollar figure from a Modal runner telemetry line if present."""
-    if line.lstrip().startswith(">"):
+    if is_assistant is True:
+        return None
+    if is_assistant is None and (
+        line.startswith(ASSISTANT_STREAM_PREFIX)
+        or line.lstrip().startswith((ASSISTANT_STREAM_PREFIX, ">"))
+    ):
         return None
     low = line.lower()
     if not any(marker in low for marker in _COST_TELEMETRY_MARKERS):
@@ -113,10 +136,11 @@ class AsyncProcessRunner:
         argv: list[str],
         *,
         extra_env: dict[str, str] | None = None,
-        on_line: Callable[[str], Awaitable[None] | None],
+        on_line: Callable[[str], Awaitable[None] | None] | None = None,
+        on_event: Callable[[StreamLine], Awaitable[None] | None] | None = None,
         timeout_s: float | None = None,
     ) -> RunResult:
-        """Execute argv with stdin=DEVNULL, streaming cleaned lines via on_line."""
+        """Execute argv with stdin=DEVNULL, streaming structured events and cleaned lines."""
         if self.is_running:
             raise RuntimeError("A job is already running; cancel it before starting another.")
 
@@ -147,15 +171,20 @@ class AsyncProcessRunner:
                 raw = await stdout.readline()
                 if not raw:
                     break
-                text = strip_ansi(raw.decode("utf-8", errors="replace"))
-                if not text:
+                ev = parse_stream_line(raw.decode("utf-8", errors="replace"))
+                if not ev.text:
                     continue
-                parsed = extract_cost_usd(text)
+                parsed = extract_cost_usd(ev.text, is_assistant=ev.is_assistant)
                 if parsed is not None:
                     last_cost = parsed
-                res = on_line(text)
-                if inspect.isawaitable(res):
-                    await res
+                if on_event is not None:
+                    ev_res = on_event(ev)
+                    if inspect.isawaitable(ev_res):
+                        await ev_res
+                if on_line is not None:
+                    res = on_line(ev.text)
+                    if inspect.isawaitable(res):
+                        await res
 
         try:
             if timeout_s is not None:
@@ -165,9 +194,15 @@ class AsyncProcessRunner:
             rc = await proc.wait()
         except TimeoutError:
             await self.cancel()
-            res = on_line(f"[TIMEOUT] Process exceeded {timeout_s:.0f}s and was terminated.")
-            if inspect.isawaitable(res):
-                await res
+            timeout_msg = f"[TIMEOUT] Process exceeded {timeout_s:.0f}s and was terminated."
+            if on_event is not None:
+                ev_res = on_event(StreamLine(text=timeout_msg, is_assistant=False))
+                if inspect.isawaitable(ev_res):
+                    await ev_res
+            if on_line is not None:
+                res = on_line(timeout_msg)
+                if inspect.isawaitable(res):
+                    await res
             rc = -15
         finally:
             if proc.returncode is None:

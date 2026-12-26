@@ -24,16 +24,55 @@ from core.io_helpers import (
 from core.llm_workbench import PromptPreset, compose_llm_payload, load_presets
 
 GPU_HOURLY_USD: dict[str, float] = {
-    "L4": 0.80,
+    "L4": 0.74,
     "A10G": 1.10,
     "L40S": 1.99,
     "A100-40GB": 2.19,
     "A100-80GB": 2.69,
 }
 
+MODAL_CPU_USD_PER_CORE_HR: float = 0.04716
+MODAL_MEM_USD_PER_GIB_HR: float = 0.007992
+MODAL_BASELINE_OVERHEAD_HR: float = 0.07
+
 VALID_PARAM_KINDS: frozenset[str] = frozenset(
     {"choice", "bool", "int", "float", "str", "path", "files", "editor", "system_editor", "session"}
 )
+
+
+def container_hourly_usd(
+    gpu: str,
+    *,
+    cpu: float = 0.0,
+    memory_mib: int = 0,
+) -> tuple[float, float]:
+    """Return (gpu_only_hr, total_container_hr) USD/hr including Modal CPU/RAM overhead."""
+    gpu_key = gpu.strip()
+    if not gpu_key or gpu_key.upper() == "LOCAL":
+        return (0.0, 0.0)
+    gpu_hr = GPU_HOURLY_USD.get(gpu_key)
+    if gpu_hr is None:
+        u = gpu_key.upper()
+        if "L40S" in u:
+            gpu_hr = GPU_HOURLY_USD["L40S"]
+        elif "L4" in u:
+            gpu_hr = GPU_HOURLY_USD["L4"]
+        elif "A100" in u and "80" in u:
+            gpu_hr = GPU_HOURLY_USD["A100-80GB"]
+        elif "A100" in u:
+            gpu_hr = GPU_HOURLY_USD["A100-40GB"]
+        elif "A10" in u:
+            gpu_hr = GPU_HOURLY_USD["A10G"]
+        else:
+            return (0.0, 0.0)
+    if cpu > 0.0 or memory_mib > 0:
+        overhead_hr = (
+            max(0.0, float(cpu)) * MODAL_CPU_USD_PER_CORE_HR
+            + (max(0, int(memory_mib)) / 1024.0) * MODAL_MEM_USD_PER_GIB_HR
+        )
+    else:
+        overhead_hr = MODAL_BASELINE_OVERHEAD_HR
+    return (gpu_hr, gpu_hr + overhead_hr)
 
 
 @dataclass(frozen=True)
@@ -72,6 +111,8 @@ class RunnerEntry:
     flags: tuple[str, ...]
     preconditions: tuple[str, ...]
     params: tuple[ParamSpec, ...] = field(default_factory=tuple)
+    cpu: float = 0.0
+    memory_mib: int = 0
 
 
 @dataclass(frozen=True)
@@ -193,6 +234,11 @@ def load_catalog(tabs_root: Path) -> list[TabSpec]:
                     )
                 )
 
+            cpu = float(row.get("cpu", 0.0))
+            memory_mib = int(row.get("memory_mib", 0))
+            if cpu < 0.0 or memory_mib < 0:
+                raise ValueError(f"Negative cpu/memory_mib in {tab_id}/{eid}")
+
             entries.append(
                 RunnerEntry(
                     tab_id=tab_id,
@@ -209,6 +255,8 @@ def load_catalog(tabs_root: Path) -> list[TabSpec]:
                     flags=tuple(str(f) for f in row.get("flags", ())),
                     preconditions=tuple(str(p) for p in row.get("preconditions", ())),
                     params=tuple(params),
+                    cpu=cpu,
+                    memory_mib=memory_mib,
                 )
             )
 

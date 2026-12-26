@@ -7,6 +7,8 @@ script = "modal_qwen4.py"
 default_gpu = "L4"
 gpu_choices = ["L4", "A10G", "L40S", "A100-40GB", "A100-80GB"]
 scaledown_s = 20
+cpu = 4.0
+memory_mib = 32768
 offload_note = "PLE->CPU + Q8_0 KV"
 flags = ["SSE-STREAM", "NON-DESTRUCTIVE"]
 preconditions = ["cmd:modal", "modal_auth", "editor"]
@@ -18,7 +20,7 @@ kind = "choice"
 env_var = "MODAL_GPU"
 default = "L4"
 choices = ["L4", "A10G", "L40S", "A100-40GB", "A100-80GB"]
-help = "Cheapest-viable GPU first. L4 ($0.80/hr) runs 2bit/3bit/4bit with PLE CPU offload."
+help = "Cheapest-viable GPU first. L4 ($0.74/hr GPU, ~$1.18/hr total w/ 4 CPU + 32GiB RAM) runs 2bit/3bit/4bit with PLE CPU offload."
 
 [[entries.params]]
 name = "quant"
