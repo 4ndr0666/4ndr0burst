@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
 import re
 import shlex
 import shutil
@@ -14,10 +16,15 @@ from typing import Any
 
 from core.io_helpers import atomic_write_text
 
-_DIFF_FENCE_RE = re.compile(r"```(?:diff|patch)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_DIFF_FENCE_RE = re.compile(r"(?m)^```(?:diff|patch)\s*\n(.*?)^```\s*$", re.DOTALL | re.IGNORECASE)
 _RAW_DIFF_RE = re.compile(r'(?m)^(?:diff --git |--- (?:"?a/|"?[a-zA-Z0-9_./~-]))')
 CTX_TIERS: tuple[int, ...] = (65536, 131072, 262144, 524288, 1048576)
 L4_SAFE_CTX_MAX: int = 262144
+_LOW_VRAM_GPUS: tuple[str, ...] = ("L4", "A10G")
+_CACHE_MAX_ENTRIES: int = 64
+
+_FILE_READ_CACHE: dict[tuple[str, int, int, int], tuple[str, bool]] = {}
+_SESSION_STATS_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
 
 
 @dataclass(frozen=True)
@@ -100,16 +107,46 @@ def load_presets(presets_path: Path) -> dict[str, PromptPreset]:
 
 
 def parse_context_paths(raw: str) -> list[Path]:
-    """Split a comma/semicolon/newline-separated list of file paths into expanded Paths."""
+    """Split a comma/semicolon/newline-separated list of file paths (quote-aware) into expanded Paths."""
     if not raw or not raw.strip():
         return []
-    parts = re.split(r"[\n,;]+", raw)
+    tokens: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i] in " \t\r\n,;":
+            i += 1
+        if i >= n:
+            break
+        if raw[i] in ('"', "'"):
+            quote = raw[i]
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                ch = raw[i]
+                if ch == "\\" and quote == '"' and i + 1 < n and raw[i + 1] in ('"', "\\"):
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == quote:
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            token = "".join(buf).strip()
+            while i < n and raw[i] not in ",;\n":
+                i += 1
+        else:
+            start = i
+            while i < n and raw[i] not in ",;\n":
+                i += 1
+            token = raw[start:i].strip()
+        if token:
+            tokens.append(token)
+
     paths: list[Path] = []
     seen: set[str] = set()
-    for part in parts:
-        cleaned = part.strip().strip('"').strip("'")
-        if not cleaned:
-            continue
+    for cleaned in tokens:
         p = Path(cleaned).expanduser()
         key = str(p)
         if key not in seen:
@@ -127,6 +164,60 @@ def find_git_root(path: Path) -> Path | None:
         if (candidate / ".git").exists():
             return candidate
     return None
+
+
+def _read_bounded_utf8_cached(resolved: Path, max_bytes: int) -> tuple[str, bool] | None:
+    """Read at most max_bytes from resolved with (path, mtime_ns, size) caching; returns (text, truncated) or None."""
+    try:
+        st = resolved.stat()
+    except OSError:
+        return None
+    key = (str(resolved), st.st_mtime_ns, st.st_size, max_bytes)
+    cached = _FILE_READ_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        with resolved.open("rb") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    truncated = len(raw_bytes) > max_bytes
+    if truncated:
+        raw_bytes = raw_bytes[:max_bytes]
+    content = raw_bytes.decode("utf-8", errors="replace")
+    if len(_FILE_READ_CACHE) >= _CACHE_MAX_ENTRIES:
+        _FILE_READ_CACHE.clear()
+    result = (content, truncated)
+    _FILE_READ_CACHE[key] = result
+    return result
+
+
+def _read_session_stats_cached(sess_path: Path) -> tuple[int, int]:
+    """Return (session_chars, session_msgs) for a session JSON file with (path, mtime_ns, size) caching."""
+    try:
+        st = sess_path.stat()
+    except OSError:
+        return 0, 0
+    key = (str(sess_path), st.st_mtime_ns, st.st_size)
+    cached = _SESSION_STATS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    session_chars = 0
+    session_msgs = 0
+    try:
+        loaded = json.loads(sess_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(loaded, list):
+            for msg in loaded:
+                if isinstance(msg, dict):
+                    session_chars += len(str(msg.get("content", "")))
+                    session_msgs += 1
+    except (OSError, json.JSONDecodeError):
+        return 0, 0
+    if len(_SESSION_STATS_CACHE) >= _CACHE_MAX_ENTRIES:
+        _SESSION_STATS_CACHE.clear()
+    result = (session_chars, session_msgs)
+    _SESSION_STATS_CACHE[key] = result
+    return result
 
 
 def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -> tuple[str, int, int, Path | None]:
@@ -147,7 +238,14 @@ def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -
     for p in paths:
         if not p.is_file():
             continue
-        resolved = p.resolve()
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        read_res = _read_bounded_utf8_cached(resolved, max_bytes_per_file)
+        if read_res is None:
+            continue
+        content, truncated = read_res
         if fallback_dir is None:
             fallback_dir = resolved.parent
         if repo_root is None:
@@ -159,12 +257,7 @@ def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -
                 rel_label = str(resolved.relative_to(base_dir))
             except ValueError:
                 rel_label = resolved.name
-        raw_bytes = p.read_bytes()
-        truncated_note = ""
-        if len(raw_bytes) > max_bytes_per_file:
-            raw_bytes = raw_bytes[:max_bytes_per_file]
-            truncated_note = f" (truncated at {max_bytes_per_file} bytes)"
-        content = raw_bytes.decode("utf-8", errors="replace")
+        truncated_note = f" (truncated at {max_bytes_per_file} bytes)" if truncated else ""
         sec = f"=== FILE: {rel_label}{truncated_note} ===\n{content.rstrip()}\n=== END FILE: {rel_label} ==="
         sections.append(sec)
         loaded += 1
@@ -173,11 +266,11 @@ def pack_context_files(raw_paths: str, *, max_bytes_per_file: int = 2_097_152) -
     return "\n\n".join(sections), loaded, total_chars, (repo_root if repo_root is not None else fallback_dir)
 
 
-def compose_llm_payload(
+def _compose_llm_payload_detailed(
     state: dict[str, Any],
     presets: dict[str, PromptPreset],
-) -> tuple[str, str, int, Path | None]:
-    """Compose effective (prompt_text, system_text, attached_file_count, repo_root) for an LLM run."""
+) -> tuple[str, str, int, int, Path | None]:
+    """Compose (prompt_text, system_text, attached_file_count, file_chars, repo_root) in a single pass."""
     preset_id = str(state.get("preset", "general")).strip() or "general"
     preset = presets.get(preset_id)
 
@@ -188,14 +281,14 @@ def compose_llm_payload(
     else:
         eff_system = preset_sys or user_sys
 
-    ctx_block, file_count, _, repo_root = pack_context_files(str(state.get("context_files", "") or ""))
+    ctx_block, file_count, file_chars, repo_root = pack_context_files(str(state.get("context_files", "") or ""))
     user_prompt = str(state.get("prompt", "") or "").strip()
     prefix = preset.prompt_prefix if preset else ""
 
     parts: list[str] = []
     if prefix and not user_prompt:
         parts.append(prefix)
-    elif prefix and user_prompt and preset and preset.expects_diff and file_count > 0:
+    elif prefix and user_prompt and file_count > 0:
         parts.append(prefix)
         parts.append(f"Additional operator instructions:\n{user_prompt}")
     elif user_prompt:
@@ -205,7 +298,17 @@ def compose_llm_payload(
         parts.append(ctx_block)
 
     eff_prompt = "\n\n".join(parts).strip()
+    return eff_prompt, eff_system, file_count, file_chars, repo_root
+
+
+def compose_llm_payload(
+    state: dict[str, Any],
+    presets: dict[str, PromptPreset],
+) -> tuple[str, str, int, Path | None]:
+    """Compose effective (prompt_text, system_text, attached_file_count, repo_root) for an LLM run."""
+    eff_prompt, eff_system, file_count, _, repo_root = _compose_llm_payload_detailed(state, presets)
     return eff_prompt, eff_system, file_count, repo_root
+
 
 def validate_llm_dispatch_inputs(
     state: dict[str, Any],
@@ -213,6 +316,9 @@ def validate_llm_dispatch_inputs(
 ) -> tuple[bool, str]:
     """Fail-closed pre-flight check blocking empty or broken-file LLM dispatches before Modal cold starts."""
     preset_id = str(state.get("preset", "general")).strip() or "general"
+    if presets and preset_id not in presets:
+        return False, f"[WARN] Unknown preset '{preset_id}'. Available: {', '.join(presets)}."
+
     user_prompt = str(state.get("prompt", "") or "").strip()
     raw_paths = str(state.get("context_files", "") or "").strip()
     parsed_paths = parse_context_paths(raw_paths)
@@ -223,6 +329,11 @@ def validate_llm_dispatch_inputs(
             preview = ", ".join(Path(m).name for m in missing[:3])
             suffix = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
             return False, f"[WARN] Context file(s) not found: {preview}{suffix}. Re-pick with Space/Enter."
+        unreadable = [str(p) for p in parsed_paths if not os.access(p, os.R_OK)]
+        if unreadable:
+            preview = ", ".join(Path(m).name for m in unreadable[:3])
+            suffix = f" (+{len(unreadable) - 3} more)" if len(unreadable) > 3 else ""
+            return False, f"[WARN] Context file(s) not readable: {preview}{suffix}."
 
     has_files = bool(parsed_paths)
     if not user_prompt and not has_files:
@@ -238,7 +349,7 @@ def validate_llm_dispatch_inputs(
 
 def infer_verify_command(raw_paths: str) -> str:
     """Deterministically infer a local syntax-check command for attached context files."""
-    paths = [p.expanduser() for p in parse_context_paths(raw_paths) if p.expanduser().is_file()]
+    paths = [p.expanduser().resolve() for p in parse_context_paths(raw_paths) if p.expanduser().is_file()]
     if not paths:
         return ""
     checks: list[str] = []
@@ -258,7 +369,9 @@ def infer_verify_command(raw_paths: str) -> str:
         elif suf == ".json":
             checks.append(f"python3 -m json.tool {q} >/dev/null")
         elif suf == ".toml":
-            checks.append(f"python3 -c 'import pathlib, sys, tomllib; tomllib.loads(pathlib.Path(sys.argv[1]).read_text())' {q}")
+            checks.append(
+                f"python3 -c 'import pathlib, sys, tomllib; tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\"))' {q}"
+            )
     if py_files:
         checks.insert(0, f"python3 -m py_compile {' '.join(py_files)}")
     return " && ".join(checks)
@@ -267,10 +380,11 @@ def infer_verify_command(raw_paths: str) -> str:
 def estimate_preflight_tokens(
     state: dict[str, Any],
     presets: dict[str, PromptPreset],
+    *,
+    is_live_chat_reply: bool = False,
 ) -> TokenEstimate:
     """Estimate input tokens with per-source breakdown and compute dynamic pre-flight mitigation."""
-    eff_prompt, eff_system, file_count, _ = compose_llm_payload(state, presets)
-    _, _, file_chars, _ = pack_context_files(str(state.get("context_files", "") or ""))
+    eff_prompt, eff_system, file_count, file_chars, _ = _compose_llm_payload_detailed(state, presets)
     prompt_chars = max(0, (len(eff_prompt) + len(eff_system)) - file_chars)
 
     session_chars = 0
@@ -281,15 +395,7 @@ def estimate_preflight_tokens(
         if sess_raw:
             sess_path = Path(sess_raw).expanduser()
             if sess_path.is_file():
-                try:
-                    loaded = json.loads(sess_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, list):
-                        for msg in loaded:
-                            if isinstance(msg, dict):
-                                session_chars += len(str(msg.get("content", "")))
-                                session_msgs += 1
-                except (OSError, json.JSONDecodeError):
-                    pass
+                session_chars, session_msgs = _read_session_stats_cached(sess_path)
 
     try:
         ctx_size = max(1, int(state.get("ctx_size", 65536)))
@@ -319,10 +425,12 @@ def estimate_preflight_tokens(
     needed_without_sess = (prompt_tokens + file_tokens) + max_tokens + 2048
     rec_ctx_no_sess = next_ctx_tier(needed_without_sess) if needed_without_sess > ctx_size else ctx_size
     cur_gpu = str(state.get("gpu", "L4")).split(",")[0].strip()
-    rec_gpu = "L40S" if (rec_ctx > L4_SAFE_CTX_MAX and cur_gpu == "L4") else None
+    quant = str(state.get("quant", "") or "").strip().lower()
+    needs_vram_bump = (rec_ctx > L4_SAFE_CTX_MAX) or (quant == "8bit")
+    rec_gpu = "L40S" if (needs_vram_bump and cur_gpu in _LOW_VRAM_GPUS) else None
 
     preset_id = str(state.get("preset", "general")).strip() or "general"
-    session_bloat_warn = preset_id != "general" and chat_mode == "chat" and session_tokens > 0
+    session_bloat_warn = (not is_live_chat_reply) and preset_id != "general" and chat_mode == "chat" and session_tokens > 0
 
     notes: list[str] = []
     if session_bloat_warn:
@@ -330,7 +438,7 @@ def estimate_preflight_tokens(
         notes.append(
             f"WASTE: +{_fmt_k(session_tokens)} stale session tok{ctx_delta} — press [o] one-shot or [n] new chat"
         )
-    elif status == "OVER":
+    if status == "OVER":
         src_parts = []
         if file_tokens:
             src_parts.append(f"files={_fmt_k(file_tokens)}")
@@ -338,13 +446,18 @@ def estimate_preflight_tokens(
             src_parts.append(f"sess={_fmt_k(session_tokens)}")
         if prompt_tokens:
             src_parts.append(f"prompt={_fmt_k(prompt_tokens)}")
-        fix_parts = [f"auto-fit ctx->{rec_ctx // 1024}K"]
+        if needed_total > CTX_TIERS[-1]:
+            fix_parts = ["exceeds 1M max ctx (trim files or [n] new chat)"]
+        else:
+            fix_parts = [f"auto-fit ctx->{rec_ctx // 1024}K"]
         if rec_gpu:
             fix_parts.append(f"gpu->{rec_gpu}")
-        if session_tokens > 0:
+        if session_tokens > 0 and not session_bloat_warn:
             fix_parts.append("[o] one-shot")
             fix_parts.append("[n] new chat")
         notes.append(f"OVER ({'+'.join(src_parts)}): {' · '.join(fix_parts)}")
+    elif quant == "8bit" and rec_gpu:
+        notes.append(f"VRAM: 8bit exceeds 24GB {cur_gpu} · auto-fit gpu->{rec_gpu}")
 
     return TokenEstimate(
         input_tokens=input_tokens,
@@ -367,30 +480,48 @@ def estimate_preflight_tokens(
 def auto_mitigate_llm_state(
     state: dict[str, Any],
     presets: dict[str, PromptPreset],
+    *,
+    is_live_chat_reply: bool = False,
 ) -> list[str]:
-    """Dynamically mitigate token/context overages before dispatch (Option 1).
+    """Dynamically mitigate token/context/VRAM overages before dispatch.
 
     Mutates state in-place only when required to fit the outgoing prompt and returns
     human-readable log lines describing every adjustment or credit-saving warning.
     """
-    est = estimate_preflight_tokens(state, presets)
+    est = estimate_preflight_tokens(state, presets, is_live_chat_reply=is_live_chat_reply)
     actions: list[str] = []
+    needed_total = est.input_tokens + est.max_tokens + 2048
+    exceeds_max_ctx = needed_total > CTX_TIERS[-1]
 
     if est.status == "OVER":
         old_ctx = est.ctx_size
         if est.recommended_ctx > old_ctx:
             state["ctx_size"] = est.recommended_ctx
+            if exceeds_max_ctx:
+                actions.append(
+                    f"[AUTO-FIX] Context Size {old_ctx} -> {est.recommended_ctx} "
+                    f"(capped at 1M; {_fmt_k(est.input_tokens)} in + {_fmt_k(est.max_tokens)} out still exceeds ceiling)"
+                )
+            else:
+                actions.append(
+                    f"[AUTO-FIX] Context Size {old_ctx} -> {est.recommended_ctx} "
+                    f"(fits {_fmt_k(est.input_tokens)} in + {_fmt_k(est.max_tokens)} out)"
+                )
+        elif exceeds_max_ctx:
             actions.append(
-                f"[AUTO-FIX] Context Size {old_ctx} -> {est.recommended_ctx} "
-                f"(fits {_fmt_k(est.input_tokens)} in + {_fmt_k(est.max_tokens)} out)"
+                f"[WARN] Estimated payload ({_fmt_k(est.input_tokens)} in + {_fmt_k(est.max_tokens)} out) "
+                "exceeds 1M maximum context window; trim files or start a fresh session."
             )
-        if est.recommended_gpu:
-            old_gpu = str(state.get("gpu", "L4"))
-            state["gpu"] = est.recommended_gpu
-            actions.append(
-                f"[AUTO-FIX] GPU Tier {old_gpu} -> {est.recommended_gpu} "
-                f"(ctx {est.recommended_ctx} exceeds safe 24GB L4 KV budget)"
-            )
+
+    if est.recommended_gpu:
+        old_gpu = str(state.get("gpu", "L4"))
+        quant = str(state.get("quant", "") or "").strip().lower()
+        state["gpu"] = est.recommended_gpu
+        if quant == "8bit" and est.recommended_ctx <= L4_SAFE_CTX_MAX:
+            reason = f"8bit quant exceeds 24GB {old_gpu} VRAM"
+        else:
+            reason = f"ctx {est.recommended_ctx} exceeds safe 24GB {old_gpu} KV budget"
+        actions.append(f"[AUTO-FIX] GPU Tier {old_gpu} -> {est.recommended_gpu} ({reason})")
 
     if est.session_bloat_warn:
         preset_id = str(state.get("preset", "general"))
@@ -408,26 +539,83 @@ def format_compact_cmd_preview(cmd: list[str], extra_env: dict[str, str]) -> str
     for k, v in extra_env.items():
         compact_parts.append(f"{k}={shlex.quote(v)}")
     for idx, arg in enumerate(cmd):
-        if idx >= 1 and cmd[idx - 1] == "run" and arg.endswith(".py"):
-            compact_parts.append(Path(arg).name)
-        elif arg.startswith("/") and (arg.endswith(".json") or arg.endswith(".txt")):
-            compact_parts.append(Path(arg).name)
+        if (idx >= 1 and cmd[idx - 1] == "run" and arg.endswith(".py")) or (
+            arg.startswith("/") and arg.endswith((".json", ".txt"))
+        ):
+            compact_parts.append(shlex.quote(Path(arg).name))
         else:
             compact_parts.append(shlex.quote(arg))
     return " ".join(compact_parts).strip()
 
 
+def _trim_raw_diff(raw_text: str) -> str:
+    """Strip trailing non-diff commentary from an unfenced unified diff."""
+    lines = raw_text.splitlines()
+    kept: list[str] = []
+    in_hunk = False
+    _META_PREFIXES = (
+        "diff --git ",
+        "index ",
+        "old mode ",
+        "new mode ",
+        "new file mode ",
+        "deleted file mode ",
+        "similarity index ",
+        "dissimilarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+        "Binary files ",
+        "--- ",
+        "+++ ",
+    )
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        if ln.startswith("```"):
+            break
+        if ln.startswith("@@ "):
+            in_hunk = True
+            kept.append(ln)
+            i += 1
+            continue
+        if ln.startswith("diff --git ") or (
+            ln.startswith("--- ") and i + 1 < n and lines[i + 1].startswith("+++ ")
+        ):
+            in_hunk = False
+            kept.append(ln)
+            i += 1
+            continue
+        if in_hunk:
+            if ln == "" or ln[0] in (" ", "-", "+") or ln.startswith(r"\ No newline at end of file"):
+                kept.append(ln)
+                i += 1
+                continue
+            break
+        if ln.startswith(_META_PREFIXES) or ln == "":
+            kept.append(ln)
+            i += 1
+            continue
+        break
+    while kept and kept[-1] == "":
+        kept.pop()
+    return "\n".join(kept)
+
+
 def extract_unified_diff(text: str) -> str:
-    """Extract a unified git diff block from a markdown model response."""
+    """Extract unified git diff block(s) from a markdown model response."""
     if not text:
         return ""
-    matches = _DIFF_FENCE_RE.findall(text)
+    matches = [m.strip() for m in _DIFF_FENCE_RE.findall(text) if m.strip()]
     if matches:
-        best = max(matches, key=len).strip()
-        return best + ("\n" if best else "")
+        valid = [m for m in matches if ("--- " in m and "+++ " in m) or "diff --git " in m]
+        combined = "\n".join(valid) if valid else max(matches, key=len)
+        return combined + ("\n" if combined else "")
     m = _RAW_DIFF_RE.search(text)
     if m:
-        raw = text[m.start() :].strip()
+        raw = _trim_raw_diff(text[m.start() :]).strip()
         return raw + ("\n" if raw else "")
     return ""
 
@@ -450,18 +638,29 @@ def _clean_diff_path(raw: str) -> str:
 
 
 def _resolve_diff_target(rel_path: str, cwd: Path) -> tuple[Path | None, str]:
-    """Resolve a diff path against cwd, falling back to a unique basename match in cwd."""
-    direct = (cwd / rel_path).resolve()
+    """Resolve a diff path strictly within cwd, falling back to a flat basename match inside cwd."""
+    if not rel_path:
+        return None, rel_path
+    rel_obj = Path(rel_path)
+    if rel_obj.is_absolute() or ".." in rel_obj.parts:
+        return None, rel_path
+
+    cwd_resolved = cwd.resolve()
+    direct = (cwd_resolved / rel_obj).resolve()
     if direct.is_file():
         try:
-            return direct, str(direct.relative_to(cwd.resolve()))
+            return direct, str(direct.relative_to(cwd_resolved))
         except ValueError:
-            return direct, rel_path
-    base = Path(rel_path).name
+            return None, rel_path
+
+    base = rel_obj.name
     if base:
-        flat = (cwd / base).resolve()
+        flat = (cwd_resolved / base).resolve()
         if flat.is_file():
-            return flat, base
+            try:
+                return flat, str(flat.relative_to(cwd_resolved))
+            except ValueError:
+                return None, rel_path
     return None, rel_path
 
 
@@ -483,10 +682,10 @@ def _find_hunk_anchor(
     file_lines: list[str],
     body: list[tuple[str, str]],
     claimed_start: int,
-) -> tuple[int, int, list[tuple[str, str]]] | None:
+) -> tuple[int, int, int, int, list[tuple[str, str]]] | None:
     """Locate a hunk in file_lines using exact, whitespace-normalized, or outer-context-trimmed matching.
 
-    Returns (start_idx, old_len, rehydrated_body) or None if not found or ambiguous.
+    Returns (start_idx, old_len, pad_top, pad_bot, rehydrated_body) or None if not found or ambiguous.
     Never drops '-' or '+' lines; only outer unchanged context lines may be trimmed on fuzz.
     """
     claimed_idx = max(0, claimed_start - 1)
@@ -534,7 +733,7 @@ def _find_hunk_anchor(
     if direct is not None:
         pos, rehydrated = direct
         old_len = sum(1 for tag, _ in rehydrated if tag in (" ", "-"))
-        return pos, old_len, rehydrated
+        return pos, old_len, 0, 0, rehydrated
 
     # Tier 3: Trim up to 3 outer leading/trailing unchanged context lines (never '-' or '+')
     max_lead = 0
@@ -553,7 +752,7 @@ def _find_hunk_anchor(
     max_lead = min(max_lead, 3)
     max_trail = min(max_trail, 3)
     trim_pairs = sorted(
-        ((l, t) for l in range(max_lead + 1) for t in range(max_trail + 1) if (l + t) > 0),
+        ((lead_n, trail_n) for lead_n in range(max_lead + 1) for trail_n in range(max_trail + 1) if (lead_n + trail_n) > 0),
         key=lambda pair: (pair[0] + pair[1], pair[0], pair[1]),
     )
     for lead, trail in trim_pairs:
@@ -574,9 +773,17 @@ def _find_hunk_anchor(
             padded.extend((" ", file_lines[i]) for i in range(pos + core_old_len, pos + core_old_len + pad_bot))
             new_start = pos - pad_top
             new_old_len = pad_top + core_old_len + pad_bot
-            return new_start, new_old_len, padded
+            return new_start, new_old_len, pad_top, pad_bot, padded
 
     return None
+
+
+def _is_file_header_boundary(lines: list[str], idx: int) -> bool:
+    """Return True if lines[idx] begins a new unified-diff file header."""
+    line = lines[idx]
+    if line.startswith("diff --git "):
+        return True
+    return line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ ")
 
 
 def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, str]:
@@ -610,8 +817,8 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
         parsed_any_file = True
 
         # Collect raw hunks for this file
-        hunks: list[tuple[int, str, list[tuple[str, str]]]] = []
-        while idx < n and not lines[idx].startswith(("diff --git ", "--- ")):
+        hunks: list[tuple[int, str, list[tuple[str, str]], bool]] = []
+        while idx < n and not _is_file_header_boundary(lines, idx):
             hm = _HUNK_HEADER_RE.match(lines[idx])
             if not hm:
                 idx += 1
@@ -620,21 +827,27 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
             header_tail = hm.group(5) or ""
             idx += 1
             body: list[tuple[str, str]] = []
-            while idx < n and not lines[idx].startswith(("diff --git ", "--- ", "@@ ")):
+            new_no_nl = False
+            last_tag = ""
+            while idx < n and not lines[idx].startswith("@@ ") and not _is_file_header_boundary(lines, idx):
                 hline = lines[idx]
-                if hline.startswith("\ No newline at end of file"):
+                if hline.startswith(r"\ No newline at end of file"):
+                    if last_tag in ("+", " "):
+                        new_no_nl = True
                     idx += 1
                     continue
                 if hline == "":
                     body.append((" ", ""))
+                    last_tag = " "
                 elif hline[0] in (" ", "-", "+"):
                     body.append((hline[0], hline[1:]))
+                    last_tag = hline[0]
                 else:
                     # Non-diff commentary line after hunk; stop this hunk
                     break
                 idx += 1
             if body:
-                hunks.append((claimed_old_start, header_tail, body))
+                hunks.append((claimed_old_start, header_tail, body, new_no_nl))
 
         old_clean = _clean_diff_path(old_raw)
         new_clean = _clean_diff_path(new_raw)
@@ -645,9 +858,15 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
         if target_path is None:
             return None, 0, f"Target file not found under {cwd}: {new_clean or old_clean}"
 
-        file_lines = target_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        anchored: list[tuple[int, int, str, list[tuple[str, str]]]] = []
-        for h_num, (claimed_start, header_tail, body) in enumerate(hunks, start=1):
+        try:
+            raw_file_text = target_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None, 0, f"Target file not readable under {cwd}: {rel_label}"
+        file_has_trailing_nl = raw_file_text.endswith("\n")
+        file_lines = raw_file_text.splitlines()
+
+        anchored: list[list[Any]] = []
+        for h_num, (claimed_start, header_tail, body, new_no_nl) in enumerate(hunks, start=1):
             anchor = _find_hunk_anchor(file_lines, body, claimed_start)
             if anchor is None:
                 return (
@@ -655,33 +874,61 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
                     0,
                     f"Hunk #{h_num} (claimed L{claimed_start}) in {rel_label}: target lines not found or ambiguous",
                 )
-            start_idx, old_len, rehydrated_body = anchor
-            anchored.append((start_idx, old_len, header_tail, rehydrated_body))
+            start_idx, old_len, pad_top, pad_bot, rehydrated_body = anchor
+            anchored.append([start_idx, old_len, pad_top, pad_bot, header_tail, rehydrated_body, new_no_nl])
             reanchored_total += 1
 
         if not anchored:
             return None, 0, f"No valid hunks parsed for {rel_label}"
 
         anchored.sort(key=lambda item: item[0])
-        for prev, nxt in zip(anchored, anchored[1:]):
-            if prev[0] + prev[1] > nxt[0]:
+        for prev, nxt in itertools.pairwise(anchored):
+            overlap = (prev[0] + prev[1]) - nxt[0]
+            if overlap > 0 and prev[3] > 0:
+                trim_prev = min(overlap, prev[3])
+                prev[5] = prev[5][:-trim_prev]
+                prev[1] -= trim_prev
+                prev[3] -= trim_prev
+                overlap -= trim_prev
+            if overlap > 0 and nxt[2] > 0:
+                trim_nxt = min(overlap, nxt[2])
+                nxt[5] = nxt[5][trim_nxt:]
+                nxt[0] += trim_nxt
+                nxt[1] -= trim_nxt
+                nxt[2] -= trim_nxt
+                overlap -= trim_nxt
+            if overlap > 0:
                 return None, 0, f"Overlapping re-anchored hunks in {rel_label} near L{nxt[0] + 1}"
 
         block_lines = [f"--- a/{rel_label}", f"+++ b/{rel_label}"]
         running_delta = 0
-        for start_idx, old_len, header_tail, rehydrated_body in anchored:
+        for start_idx, old_len, _, _, header_tail, rehydrated_body, new_no_nl in anchored:
             new_len = sum(1 for tag, _ in rehydrated_body if tag in (" ", "+"))
             old_start_1 = start_idx + 1
             new_start_1 = old_start_1 + running_delta
             block_lines.append(f"@@ -{old_start_1},{old_len} +{new_start_1},{new_len} @@{header_tail}")
-            for tag, txt in rehydrated_body:
+
+            touches_eof_no_nl = (not file_has_trailing_nl) and (start_idx + old_len == len(file_lines))
+            last_old_pos = max((i for i, (t, _) in enumerate(rehydrated_body) if t in (" ", "-")), default=-1)
+            last_new_pos = max((i for i, (t, _) in enumerate(rehydrated_body) if t in (" ", "+")), default=-1)
+
+            for i_line, (tag, txt) in enumerate(rehydrated_body):
                 block_lines.append(f"{tag}{txt}")
+                if touches_eof_no_nl and i_line == last_old_pos and (tag == "-" or (tag == " " and i_line == last_new_pos)):
+                    block_lines.append(r"\ No newline at end of file")
+                if new_no_nl and i_line == last_new_pos and tag == "+":
+                    block_lines.append(r"\ No newline at end of file")
             running_delta += new_len - old_len
         out_blocks.append("\n".join(block_lines))
 
     if not parsed_any_file or not out_blocks:
         return None, 0, "No unified diff file headers found."
     return "\n".join(out_blocks) + "\n", reanchored_total, f"re-anchored {reanchored_total} hunk(s)"
+
+
+def _first_error_line(proc: subprocess.CompletedProcess[str]) -> str:
+    raw = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"rc={proc.returncode}"
+    return raw.splitlines()[0]
 
 
 def verify_and_save_patch(
@@ -711,8 +958,7 @@ def verify_and_save_patch(
     try:
         proc = subprocess.run(
             [git_bin, "-C", str(cwd), "apply", "--check", "--recount", "--ignore-whitespace", str(patch_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=30,
             check=False,
@@ -722,7 +968,7 @@ def verify_and_save_patch(
     if proc.returncode == 0:
         return PatchCheckResult(True, patch_path, cwd, apply_cmd, "git apply --check --recount PASS")
 
-    err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip().splitlines()[0]
+    err = _first_error_line(proc)
     reanchored_diff, hunk_count, reanchor_note = reanchor_unified_diff(diff_text, cwd)
     if reanchored_diff is not None:
         raw_backup = md_file.with_suffix(".raw.patch")
@@ -731,8 +977,7 @@ def verify_and_save_patch(
         try:
             proc2 = subprocess.run(
                 [git_bin, "-C", str(cwd), "apply", "--check", "--recount", "--ignore-whitespace", str(patch_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 text=True,
                 timeout=30,
                 check=False,
@@ -749,7 +994,7 @@ def verify_and_save_patch(
             )
         # Restore original raw patch if re-anchored version still failed git apply
         atomic_write_text(patch_path, diff_text)
-        err2 = (proc2.stderr or proc2.stdout or f"rc={proc2.returncode}").strip().splitlines()[0]
+        err2 = _first_error_line(proc2)
         return PatchCheckResult(False, patch_path, cwd, apply_cmd, f"git apply --check failed: {err2}")
 
     return PatchCheckResult(
@@ -763,6 +1008,8 @@ def verify_and_save_patch(
 
 def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:
     """Apply a verified .patch file cleanly using git apply --recount --ignore-whitespace."""
+    if not patch_result.ok:
+        return False, f"Refusing to apply unverified patch: {patch_result.detail}"
     if patch_result.patch_path is None or not patch_result.patch_path.is_file():
         return False, "No patch file available to apply."
     git_bin = shutil.which("git")
@@ -772,8 +1019,7 @@ def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             [git_bin, "-C", str(cwd), "apply", "--recount", "--ignore-whitespace", str(patch_result.patch_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=30,
             check=False,
@@ -782,7 +1028,7 @@ def apply_verified_patch(patch_result: PatchCheckResult) -> tuple[bool, str]:
         return False, "git apply timed out after 30s."
     if proc.returncode == 0:
         return True, f"Applied {patch_result.patch_path.name} in {cwd}"
-    err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+    err = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"rc={proc.returncode}"
     return False, f"git apply failed: {err}"
 
 
@@ -796,9 +1042,14 @@ def build_continuation_prompt(
     tail_lines: list[str] = []
     if saved_md_path is not None and saved_md_path.expanduser().is_file():
         raw = saved_md_path.expanduser().read_text(encoding="utf-8", errors="replace")
-        if "## Response" in raw:
-            raw = raw.split("## Response", 1)[1]
+        if "\n## Response (" in raw:
+            body_part = raw.rsplit("\n## Response (", 1)[1]
+            lines = body_part.splitlines()[1:]
+        elif raw.startswith("## Response ("):
             lines = raw.splitlines()[1:]
+        elif "## Response" in raw:
+            body_part = raw.rsplit("## Response", 1)[1]
+            lines = body_part.splitlines()[1:]
         else:
             lines = raw.splitlines()
         tail_lines = [ln for ln in lines if ln.strip()][-3:]
@@ -838,7 +1089,7 @@ def parse_warm_containers(output: str) -> tuple[int, list[str]]:
     for line in output.splitlines():
         if "ta-" not in line:
             continue
-        cols = [c.strip() for c in line.split("│") if c.strip()]
+        cols = [c.strip() for c in re.split(r"[│|]", line) if c.strip()]
         if len(cols) >= 3 and cols[0].startswith("ta-"):
             apps.append(cols[2])
         else:
@@ -848,17 +1099,19 @@ def parse_warm_containers(output: str) -> tuple[int, list[str]]:
     return len(apps), apps
 
 
-_CTX_OVERFLOW_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)\s*,\s*"n_ctx"\s*:\s*(\d+)')
+_CTX_PROMPT_TOKENS_RE = re.compile(r'"n_prompt_tokens"\s*:\s*(\d+)')
+_CTX_N_CTX_RE = re.compile(r'"n_ctx"\s*:\s*(\d+)')
 
 
 def parse_context_overflow(text: str) -> tuple[int, int] | None:
     """Extract (n_prompt_tokens, n_ctx) from a llama-server exceed_context_size_error message."""
     if not text or "exceed_context_size_error" not in text:
         return None
-    m = _CTX_OVERFLOW_RE.search(text)
-    if not m:
+    m_tok = _CTX_PROMPT_TOKENS_RE.search(text)
+    m_ctx = _CTX_N_CTX_RE.search(text)
+    if not m_tok or not m_ctx:
         return None
-    return int(m.group(1)), int(m.group(2))
+    return int(m_tok.group(1)), int(m_ctx.group(1))
 
 
 _EMBEDDED_FILE_BLOCK_RE = re.compile(

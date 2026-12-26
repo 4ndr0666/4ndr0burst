@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Batch CLI image editor for FireRed-Experimental-Turbo on Modal (locked to 2K high_detail).
 
 Runs FireRed-Image-Edit-1.1 + prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V23 (FP8)
@@ -17,6 +18,8 @@ import io
 import os
 import random
 import re
+import sys
+import tempfile
 from pathlib import Path
 
 import modal
@@ -39,9 +42,10 @@ DEFAULT_PROMPT = (
     "and natural color depth. Preserve the original composition and lighting."
 )
 
-_gpu_env = os.environ.get("MODAL_GPU", "L40S,A100-40GB,A100-80GB")
-GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()]
-GPU_TYPE = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
+DEFAULT_GPU_FALLBACK = "L40S,A100-40GB,A100-80GB"
+_gpu_env = os.environ.get("MODAL_GPU") or DEFAULT_GPU_FALLBACK
+GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()] or DEFAULT_GPU_FALLBACK.split(",")
+GPU_TYPE: str | list[str] = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
 
 CACHE_DIR = "/cache/hf"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -50,6 +54,9 @@ MAX_SEED = 2**31 - 1
 
 app = modal.App(APP_NAME)
 hf_cache_vol = modal.Volume.from_name("firered-edit-hf-cache", create_if_missing=True)
+
+_hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+_HF_SECRETS = [modal.Secret.from_dict({"HF_TOKEN": _hf_token})] if _hf_token else []
 
 gpu_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -100,6 +107,7 @@ def _gpu_rate_per_sec(gpu_name: str) -> float:
 def _patch_fp8_modules(model) -> int:
     """JIT-upcast FP8 Linear and RMSNorm weights to activation dtype (~19 GB vs ~38 GB)."""
     import types
+
     import torch
     from diffusers.models.normalization import RMSNorm
 
@@ -130,7 +138,7 @@ def _patch_fp8_modules(model) -> int:
     for module in model.modules():
         if isinstance(module, torch.nn.Linear) and module.weight.dtype in fp8_dtypes:
             module.forward = types.MethodType(_fp8_linear_forward, module)
-            setattr(module, "compute_dtype", torch.bfloat16)
+            module.compute_dtype = torch.bfloat16
             count += 1
         elif isinstance(module, RMSNorm) and module.weight is not None and module.weight.dtype in fp8_dtypes:
             module.forward = types.MethodType(_fp8_rmsnorm_forward, module)
@@ -142,6 +150,7 @@ def _patch_fp8_modules(model) -> int:
     gpu=GPU_TYPE,
     image=gpu_image,
     volumes={CACHE_DIR: hf_cache_vol},
+    secrets=_HF_SECRETS,
     scaledown_window=20,
     max_containers=1,
     timeout=600,
@@ -153,6 +162,7 @@ class FireRedEditWorker:
     @modal.enter()
     def load_model(self) -> None:
         import sys
+
         import torch
 
         if SPACE_CODE_DIR not in sys.path:
@@ -230,14 +240,22 @@ class FireRedEditWorker:
     def _ensure_style_lora(self, style) -> None:
         if not style.uses_lora or style.key in self.loaded_styles:
             return
-        print(f"[worker] Lazy-loading style LoRA: {style.key}...", flush=True)
+        lora_snap = (
+            Path(CACHE_DIR)
+            / "hub"
+            / f"models--{style.repo.replace('/', '--')}"
+            / "snapshots"
+        )
+        was_cached = lora_snap.is_dir() and any(lora_snap.iterdir())
+        print(f"[worker] Lazy-loading style LoRA: {style.key} (cached={was_cached})...", flush=True)
         self.pipe.load_lora_weights(
             style.repo,
             weight_name=style.weight_name,
             adapter_name=style.adapter_name,
         )
         self.loaded_styles.add(style.key)
-        hf_cache_vol.commit()
+        if not was_cached:
+            hf_cache_vol.commit()
 
     @modal.method()
     def edit_bytes(
@@ -252,6 +270,7 @@ class FireRedEditWorker:
         import gc
         import sys
         import time
+
         import torch
         from PIL import Image, ImageOps
 
@@ -290,9 +309,6 @@ class FireRedEditWorker:
 
         t0 = time.perf_counter()
         te_on_gpu = False
-        if self._offload_te:
-            self.pipe.text_encoder.to(self.device)
-            te_on_gpu = True
 
         def _step_cb(pipeline, step_idx, timestep, cb_kwargs):
             nonlocal te_on_gpu
@@ -303,6 +319,9 @@ class FireRedEditWorker:
             return cb_kwargs
 
         try:
+            if self._offload_te:
+                te_on_gpu = True
+                self.pipe.text_encoder.to(self.device)
             generator = torch.Generator(device=self.device).manual_seed(actual_seed)
             result = self.pipe(
                 image=pil_images,
@@ -339,6 +358,24 @@ class FireRedEditWorker:
 DEFAULT_OUT_DIR = str(Path.home() / "firered" / "edited")
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> Path:
+    """Write bytes atomically via mkstemp + fsync + os.replace, cleaning up on error."""
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        return target
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _sanitize_stem(stem: str) -> str:
     cleaned = re.sub(r"\s+", "_", stem.strip())
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned)
@@ -364,6 +401,10 @@ def _collect_inputs(input_path: str, pattern: str, recursive: bool) -> list[Path
     if not src.exists():
         raise FileNotFoundError(f"Input path does not exist: {src}")
     if src.is_file():
+        if src.suffix.lower() not in IMAGE_EXTS:
+            raise ValueError(
+                f"Unsupported image extension '{src.suffix}' for {src}. Supported: {', '.join(sorted(IMAGE_EXTS))}"
+            )
         return [src]
     if pattern:
         matches = sorted(src.rglob(pattern) if recursive else src.glob(pattern))
@@ -387,29 +428,50 @@ def main(
 ) -> None:
     """Edit one image, a folder, or a manifest on a warm Modal GPU in 2K high_detail mode."""
     if style not in VALID_STYLES:
-        print(f"Invalid --style '{style}'. Choose from: {', '.join(VALID_STYLES)}", flush=True)
-        return
+        print(f"Invalid --style '{style}'. Choose from: {', '.join(VALID_STYLES)}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if not (1 <= steps <= 50):
+        print(f"Invalid --steps '{steps}'. Valid range: 1 to 50.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if seed < -1 or seed > MAX_SEED:
+        print(f"Invalid --seed '{seed}'. Valid range: -1 to {MAX_SEED}.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
     effective_prompt = prompt if prompt.strip() else DEFAULT_PROMPT
 
     if manifest:
         mpath = Path(manifest).expanduser()
-        files = [
+        if not mpath.is_file():
+            print(f"Error: --manifest not found: {mpath}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        raw_entries = [
             Path(line.strip()).expanduser()
             for line in mpath.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        files = [f for f in files if f.is_file()]
+        missing = [f for f in raw_entries if not f.is_file()]
+        if missing:
+            print(f"Error: manifest contains missing file(s): {', '.join(str(m) for m in missing[:3])}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        unsupported = [f for f in raw_entries if f.suffix.lower() not in IMAGE_EXTS]
+        if unsupported:
+            print(f"Error: manifest contains unsupported image file(s): {', '.join(str(u) for u in unsupported[:3])}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        files = raw_entries
         src_root = None
     elif input_path:
-        files = _collect_inputs(input_path, pattern=pattern, recursive=recursive)
+        try:
+            files = _collect_inputs(input_path, pattern=pattern, recursive=recursive)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
         src_root = Path(input_path).expanduser()
     else:
-        print("Provide --input-path or --manifest.", flush=True)
-        return
+        print("Provide --input-path or --manifest.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
     if not files:
-        print("No supported image files found.", flush=True)
-        return
+        print("No supported image files found.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
     out_root = Path(output_dir).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -434,14 +496,15 @@ def main(
                 seed=seed,
                 style_key=style,
             )
-            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
-            tmp_out.write_bytes(out_bytes)
-            os.replace(tmp_out, out_path)
+            _atomic_write_bytes(out_path, out_bytes)
             print(f"[1/1] OK: {out_path.name} ({summary})", flush=True)
-            print(f"\nCompute cost: ~${est_usd:.4f} (~{est_usd * 100:.2f}c) + cold/idle window", flush=True)
+            print(
+                f"\nFinished: 1 edited, 0 skipped, 0 failed | inference compute: ~${est_usd:.4f} (~{est_usd * 100:.2f}c) -> {out_root.resolve()}",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[1/1] FAIL -> {exc}", flush=True)
-            raise SystemExit(1)
+            raise SystemExit(1) from exc
         return
 
     total = len(files)
@@ -452,8 +515,9 @@ def main(
         rel = img_path.relative_to(src_root) if (src_root is not None and src_root.is_dir()) else Path(img_path.name)
         target_dir = out_root / rel.parent
         out_path = _next_output_path(target_dir, img_path.stem, steps, style)
+        display_rel = str(rel.parent / out_path.name) if str(rel.parent) not in ("", ".") else out_path.name
 
-        print(f"[{idx}/{total}] Editing {img_path.name} -> {out_path.name} ...", flush=True)
+        print(f"[{idx}/{total}] Editing {img_path.name} -> {display_rel} ...", flush=True)
         try:
             out_bytes, summary, est_usd = worker.edit_bytes.remote(
                 [img_path.read_bytes()],
@@ -462,13 +526,11 @@ def main(
                 seed=seed,
                 style_key=style,
             )
-            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
-            tmp_out.write_bytes(out_bytes)
-            os.replace(tmp_out, out_path)
+            _atomic_write_bytes(out_path, out_bytes)
             done += 1
             total_usd += est_usd
-            print(f"[{idx}/{total}] OK: {out_path.name} ({summary})", flush=True)
-        except Exception as exc:
+            print(f"[{idx}/{total}] OK: {display_rel} ({summary})", flush=True)
+        except Exception as exc:  # noqa: BLE001
             failed += 1
             print(f"[{idx}/{total}] FAIL: {img_path.name} -> {exc}", flush=True)
 

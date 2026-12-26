@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Batch CLI image upscaler for Kandinsky-ImageSR-2.0 (BF16) on Modal.
 
 Upscales a single image, a directory of images, or a glob pattern on a single
@@ -5,7 +6,7 @@ warm Modal GPU container, saving lossless PNG outputs directly to your local
 machine with standardized auto-incrementing names (_001.png, _002.png, ...).
 
 Cost-optimized defaults (4ndr0neering-v12 audit):
-  - GPU fallback order: L4 ($0.80/hr, 24 GB) -> L40S ($1.99/hr) -> A10G ($1.10/hr) -> A100-40GB ($2.19/hr)
+  - GPU fallback order: L4 ($0.80/hr, 24 GB) -> A10G ($1.10/hr) -> L40S ($1.99/hr) -> A100-40GB ($2.19/hr)
     (Kandinsky-ImageSR-2.0 BF16 peaks at ~9.35 GiB VRAM at x4, fitting resident on L4)
   - scaledown_window=20s (cuts idle tail by 67% vs 60s)
   - Snapshot-verified HF Volume cache check + HF_XET_HIGH_PERFORMANCE=1 + TF32
@@ -15,6 +16,8 @@ Cost-optimized defaults (4ndr0neering-v12 audit):
 import io
 import os
 import re
+import sys
+import tempfile
 from pathlib import Path
 
 import modal
@@ -27,16 +30,21 @@ WHEEL_URL = (
     "python/kandinsky_image_sr-1.1.1-py3-none-any.whl"
 )
 # Cheapest -> priciest Modal GPU order; 9.35 GiB peak VRAM fits resident on L4 (24 GB)
-_gpu_env = os.environ.get("MODAL_GPU", "L4,L40S,A10G,A100-40GB")
-GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()]
-GPU_TYPE = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
+DEFAULT_GPU_FALLBACK = "L4,A10G,L40S,A100-40GB"
+_gpu_env = os.environ.get("MODAL_GPU") or DEFAULT_GPU_FALLBACK
+GPU_SPEC = [g.strip() for g in _gpu_env.split(",") if g.strip()] or DEFAULT_GPU_FALLBACK.split(",")
+GPU_TYPE: str | list[str] = GPU_SPEC[0] if len(GPU_SPEC) == 1 else GPU_SPEC
 
 MAX_OUTPUT_SIDE = 8192
 CACHE_DIR = "/cache/hf"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+VALID_SCALES = (1, 2, 4)
 
 app = modal.App(APP_NAME)
 hf_cache_vol = modal.Volume.from_name("kandinsky-imagesr-hf-cache", create_if_missing=True)
+
+_hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+_HF_SECRETS = [modal.Secret.from_dict({"HF_TOKEN": _hf_token})] if _hf_token else []
 
 gpu_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -90,6 +98,7 @@ def _fit_input_size(size: tuple[int, int], scale: int) -> tuple[int, int]:
     gpu=GPU_TYPE,
     image=gpu_image,
     volumes={CACHE_DIR: hf_cache_vol},
+    secrets=_HF_SECRETS,
     scaledown_window=20,
     max_containers=1,
     timeout=360,
@@ -107,6 +116,7 @@ class KandinskyImageSRWorker:
         torch.backends.cudnn.allow_tf32 = True
 
         hf_cache_vol.reload()
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         self.gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
         snap_dir = (
             Path(CACHE_DIR)
@@ -123,12 +133,12 @@ class KandinskyImageSRWorker:
         self.pipe = KandinskyImageSRPipeline.from_pretrained(
             MODEL_ID,
             dtype=torch.bfloat16,
-        ).to("cuda")
+        ).to(device)
 
         if not was_cached:
             print("[worker] Committing weights to Modal Volume...", flush=True)
             hf_cache_vol.commit()
-        print("[worker] Model ready on CUDA.", flush=True)
+        print(f"[worker] Model ready on {device.upper()}.", flush=True)
 
     @modal.method()
     def upscale_bytes(
@@ -140,17 +150,18 @@ class KandinskyImageSRWorker:
         """Upscale a single image in memory and return lossless PNG bytes, summary, and USD cost."""
         import tempfile
         import time
-        from PIL import Image
+
         from kandinsky_image_sr.image_processor import to_srgb
         from kandinsky_image_sr.png import save_png
+        from PIL import Image, ImageOps
 
-        if scale not in (1, 2, 4):
+        if scale not in VALID_SCALES:
             raise ValueError("scale must be 1, 2, or 4")
         if not 0 <= creativity <= 8:
             raise ValueError("creativity must be an integer between 0 and 8")
 
         t0 = time.perf_counter()
-        img = to_srgb(Image.open(io.BytesIO(image_bytes)).convert("RGB"))
+        img = to_srgb(ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB"))
         original_size = img.size
         fitted_size = _fit_input_size(original_size, scale)
         if fitted_size != original_size:
@@ -181,6 +192,24 @@ class KandinskyImageSRWorker:
 DEFAULT_OUT_DIR = str(Path.home() / "kardinsky" / "upscaled")
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> Path:
+    """Write bytes atomically via mkstemp + fsync + os.replace, cleaning up on error."""
+    target = path.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        return target
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _sanitize_stem(stem: str) -> str:
     cleaned = re.sub(r"\s+", "_", stem.strip())
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned)
@@ -205,6 +234,10 @@ def _collect_inputs(input_path: str, pattern: str, recursive: bool) -> list[Path
     if not src.exists():
         raise FileNotFoundError(f"Input path does not exist: {src}")
     if src.is_file():
+        if src.suffix.lower() not in IMAGE_EXTS:
+            raise ValueError(
+                f"Unsupported image extension '{src.suffix}' for {src}. Supported: {', '.join(sorted(IMAGE_EXTS))}"
+            )
         return [src]
     if pattern:
         matches = sorted(src.rglob(pattern) if recursive else src.glob(pattern))
@@ -224,25 +257,47 @@ def main(
     recursive: bool = False,
 ) -> None:
     """Upscale one image, a folder, or a newline-delimited manifest file on a warm Modal GPU."""
+    if scale not in VALID_SCALES:
+        print(f"Invalid --scale '{scale}'. Valid: {', '.join(map(str, VALID_SCALES))}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    if not (0 <= creativity <= 8):
+        print(f"Invalid --creativity '{creativity}'. Valid range: 0 to 8.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+
     if manifest:
         mpath = Path(manifest).expanduser()
-        files = [
+        if not mpath.is_file():
+            print(f"Error: --manifest not found: {mpath}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        raw_entries = [
             Path(line.strip()).expanduser()
             for line in mpath.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        files = [f for f in files if f.is_file()]
+        missing = [f for f in raw_entries if not f.is_file()]
+        if missing:
+            print(f"Error: manifest contains missing file(s): {', '.join(str(m) for m in missing[:3])}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        unsupported = [f for f in raw_entries if f.suffix.lower() not in IMAGE_EXTS]
+        if unsupported:
+            print(f"Error: manifest contains unsupported image file(s): {', '.join(str(u) for u in unsupported[:3])}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        files = raw_entries
         src_root = None
     elif input_path:
-        files = _collect_inputs(input_path, pattern=pattern, recursive=recursive)
+        try:
+            files = _collect_inputs(input_path, pattern=pattern, recursive=recursive)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
         src_root = Path(input_path).expanduser()
     else:
-        print("Provide --input-path or --manifest.", flush=True)
-        return
+        print("Provide --input-path or --manifest.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
     if not files:
-        print("No supported image files found.", flush=True)
-        return
+        print("No supported image files found.", file=sys.stderr, flush=True)
+        raise SystemExit(2)
 
     out_root = Path(output_dir).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -262,21 +317,20 @@ def main(
         rel = img_path.relative_to(src_root) if (src_root is not None and src_root.is_dir()) else Path(img_path.name)
         target_dir = out_root / rel.parent
         out_path = _next_output_path(target_dir, img_path.stem, scale, creativity)
+        display_rel = str(rel.parent / out_path.name) if str(rel.parent) not in ("", ".") else out_path.name
 
-        print(f"[{idx}/{total}] Upscaling {img_path.name} -> {out_path.name} ...", flush=True)
+        print(f"[{idx}/{total}] Upscaling {img_path.name} -> {display_rel} ...", flush=True)
         try:
             out_bytes, summary, est_usd = worker.upscale_bytes.remote(
                 img_path.read_bytes(),
                 scale=scale,
                 creativity=creativity,
             )
-            tmp_out = out_path.with_name(f".{out_path.name}.tmp")
-            tmp_out.write_bytes(out_bytes)
-            os.replace(tmp_out, out_path)
+            _atomic_write_bytes(out_path, out_bytes)
             done += 1
             total_usd += est_usd
-            print(f"[{idx}/{total}] OK: {out_path.name} ({summary})", flush=True)
-        except Exception as exc:
+            print(f"[{idx}/{total}] OK: {display_rel} ({summary})", flush=True)
+        except Exception as exc:  # noqa: BLE001
             failed += 1
             print(f"[{idx}/{total}] FAIL: {img_path.name} -> {exc}", flush=True)
 

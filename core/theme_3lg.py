@@ -38,19 +38,40 @@ TOKENS: Final[dict[str, str]] = {
 }
 
 
+def build_fzf_color_arg(*, include_marker: bool = False) -> str:
+    """Build an fzf --color=... flag strictly derived from canonical TOKENS."""
+    t = TOKENS
+    parts = [
+        f"bg:{t['metal950']}",
+        f"bg+:{t['metal800']}",
+        f"fg:{t['textPrimary']}",
+        f"fg+:{t['accentEmitter']}",
+        f"hl:{t['accentEmitter']}",
+        f"hl+:{t['accentEmitterHighlight']}",
+        f"pointer:{t['accentEmitter']}",
+    ]
+    if include_marker:
+        parts.append(f"marker:{t['success']}")
+    parts.extend(
+        [
+            f"border:{t['metal700']}",
+            f"prompt:{t['accentEmitter']}",
+            f"header:{t['textSecondary']}",
+            f"info:{t['success']}",
+        ]
+    )
+    return "--color=" + ",".join(parts)
+
+
 def build_prompt_toolkit_style_dict() -> dict[str, str]:
     """Return a flat-etched, debossed prompt_toolkit Style mapping strictly derived from TOKENS."""
     t = TOKENS
     return {
         # Root & flush metal panels
         "": f"bg:{t['metal900']} {t['textPrimary']}",
-        "root": f"bg:{t['metal900']} {t['textPrimary']}",
-        "panel": f"bg:{t['metal900']} {t['textSecondary']}",
-        "recess": f"bg:{t['metal950']} {t['textPrimary']}",
-        "groove": f"bg:{t['metal950']} {t['textSecondary']}",
-        # Thin chamfered hairline borders (flush with metal900 plate)
-        "frame.border": f"bg:{t['metal900']} {t['metal700']}",
-        "frame.border.active": f"bg:{t['metal900']} {t['accentEmitterShadow']}",
+        "panel": f"bg:{t['metal850']} {t['textSecondary']}",
+        # Thin chamfered hairline borders (cold inactiveGroove when inactive)
+        "frame.border": f"bg:{t['metal900']} {t['inactiveGroove']}",
         "frame.label": f"bg:{t['metal900']} {t['textDisabled']}",
         "frame.label.active": f"bg:{t['metal900']} {t['metal300']} bold",
         # Header rail (flat-etched on recessed metal950 channel)
@@ -74,8 +95,6 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "param.key": f"bg:{t['metal900']} {t['textDisabled']}",
         "param.val": f"bg:{t['metal900']} {t['textSecondary']}",
         "param.val.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
-        "param.disabled": f"bg:{t['metal900']} {t['textDisabled']}",
-        "param.preset.active": f"bg:{t['metal900']} {t['accentEmitter']} bold",
         "param.hint.active": f"bg:{t['metal900']} {t['accentEmitter']}",
         "nav.header.active": f"bg:{t['metal900']} {t['accentEmitter']} bold",
         "trace.rail": f"bg:{t['metal900']} {t['accentEmitterShadow']}",
@@ -91,8 +110,8 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "badge.err": f"bg:{t['metal900']} {t['danger']} bold",
         "badge.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "cmd.preview": f"bg:{t['metal900']} {t['textSecondary']}",
-        # Recessed console output (cyan differentiates live model output from dim Modal logs)
-        "console": f"bg:{t['metal950']} {t['accentEmitter']}",
+        # Recessed console output (#15FFFF strictly for live model output; neutral text for generic stream)
+        "console": f"bg:{t['metal950']} {t['textPrimary']}",
         "console.model": f"bg:{t['metal950']} {t['accentEmitter']}",
         "console.stream": f"bg:{t['metal950']} {t['metal100']}",
         "console.ok": f"bg:{t['metal950']} {t['success']}",
@@ -109,8 +128,6 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "footer.key.danger": f"bg:{t['metal950']} {t['danger']} bold",
         # Dialog / inline prompt input
         "dialog": f"bg:{t['metal900']} {t['textPrimary']}",
-        "dialog.body": f"bg:{t['metal900']} {t['textPrimary']}",
-        "dialog.shadow": f"bg:{t['metal950']}",
         "input.field": f"bg:{t['metal950']} {t['metal100']}",
         # Path autocomplete dropdown menu (3lectric6lass v1.2)
         "completion-menu": f"bg:{t['metal950']} {t['textSecondary']}",

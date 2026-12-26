@@ -19,25 +19,24 @@ auth_tokens.json
 project.p2p
 
 # == 2. OFFENSIVE TRADECRAFT & RESEARCH ==
-compare         
-0-tests/*        
-recon_results/  
+compare
+0-tests/*
+recon_results/
 threat_reports/
-payload_stubs/  
-scans/         
-targets.txt    
+payload_stubs/
+scans/
+targets.txt
 payloads/generated_*
-.gemini/       
+.gemini/
 GEMINI.md
 .ai_checkpoints/
 .prompt_history/
 matrix_cache.json
 finalize_temp/
-.burp/          
-.ZAP/           
+.burp/
+.ZAP/
 *.session
 *.lock
-*lock
 # EXCEPTION: Preserve deterministic builds across ecosystems
 !package-lock.json
 !yarn.lock
@@ -56,6 +55,8 @@ __pycache__/
 *.pyc
 *$py.class
 .Python
+.venv/
+venv/
 .pytest_cache/
 .mypy_cache/
 .codex-venv/
@@ -128,9 +129,9 @@ Captures/
 .zcompdump
 .bash_history
 .zsh_history
+.*_history
 .history/
 .nvm/
-*history*
 .thumbnails/
 $RECYCLE.BIN/
 desktop.ini
@@ -150,8 +151,9 @@ logs/
 *.sw?
 *.~?
 *~
-*tmp*
-*.tmp*
+*.tmp
+*.tmp.*
+tmp/
 *.cache*
 *.part
 
@@ -176,6 +178,3 @@ logs/
 *.webp
 *.deb
 *.rpm
-core/__pycache__/theme_3lg.cpython-314.pyc
-core/__pycache__/io_helpers.cpython-314.pyc
-tests/__pycache__/test_core.cpython-314.pyc

@@ -50,12 +50,13 @@ python3 -m unittest discover -s tests -v
 - `1`–`4` / `Tab` / `Shift+Tab`: Switch tab (`LLM`, `Image Edit`, `Upscale`, `Ops / Cost`)
 - `m`: Cycle model within the active tab
 - `↑`/`↓` *(or `j`/`k`)*: Select parameter (or select command on `Ops / Cost`)
-- `Space` / `Enter`: Toggle boolean, cycle enum, edit inline (`Tab` autocompletes paths, `Ctrl-F` opens `fzf`), or open `$EDITOR`
+- `Space` / `Enter`: Toggle boolean, cycle enum, launch `fzf` directly on `path`/`files` fields (or edit inline with `Tab` path completion and `Ctrl-F` `fzf`), or open `$EDITOR`
 - `p`: Open `fzf` picker (`fzf --multi` with `Tab` multi-select on `Context Files`)
-- `e` / `s` / `u`: `$EDITOR` user prompt / persisted system prompt / clear system prompt
+- `e` / `s` / `u`: `$EDITOR` user prompt (or selected text file) / persisted system prompt / clear system prompt
 - `o`: Toggle `Session Mode` (`one-shot` ↔ `chat`) to drop prior history and save credits on preset runs
 - `n`: Rotate to next numbered chat session (`session_NNN.json`, never overwrites)
-- `C` *(Shift+C)*: Load anchored continuation prompt from the last saved response (or console tail after `ERR`)
+- `t`: Load and view the active `Session File` transcript in the expanded console
+- `C` *(Shift+C)*: Load anchored continuation prompt from the last saved LLM response, active session, or console tail after `ERR`
 - `a`: Apply last verified `.patch` (`git apply --recount --ignore-whitespace`) and run optional `Verify Cmd`
 - `z` / `f`: Toggle `HUD-ZOOM` expanded console / toggle console focus
 - `PgUp` / `PgDn`: Scroll console from anywhere
@@ -64,8 +65,10 @@ python3 -m unittest discover -s tests -v
 ### Live Console (Vim Navigation)
 - `j` / `k` / arrows, `g` / `gg`, `G`: Scroll line-by-line, jump to top, jump to bottom
 - `v` / `V`: Toggle character-wise or line-wise visual selection
-- `y`: Yank visual selection (or current line, stripping `> ` prefix) to system clipboard (`wl-copy` / `xclip` / `xsel`)
-- `e`: Open last saved output file (or live console scratch buffer) directly in `$EDITOR` (`nvim`)
+- `y`: Yank visual selection or current line (stripping `> ` prefixes) to system clipboard (`wl-copy` / `xclip` / `xsel` / `pbcopy`)
+- `e`: Compose a follow-up reply in `$EDITOR` on the LLM tab (or open last saved output / console scratch buffer in `$EDITOR` on other tabs)
+- `O` *(Shift+O)*: Open last saved text output file (or live console scratch buffer) directly in `$EDITOR` (`nvim`)
+- `r` / `C`: Send reply / load anchored continuation directly from the console
 - `Esc` *(or `i`)*: Exit visual mode / return from console
 
 ## LLM Audit & Unified-Diff Workbench
@@ -78,11 +81,11 @@ python3 -m unittest discover -s tests -v
    - `vlm-prompt`: Visual prompt crafting for FireRed / Kandinsky / Flux.
    - `pr-summary`: Conventional commit message and concise PR notes.
    *(Preset system prompts are written to a private transport file and never overwrite your persisted `~/qwen4/system_prompt.txt`.)*
-2. **Attach local files with `Context Files`**: Press **`[p]`** to open `fzf --multi` (`Tab` marks multiple files, `Enter` confirms). Attached files are packed as `=== FILE: <relpath> ===` blocks with automatic Git repo root detection.
-3. **Check the Pre-Flight Token Budget & Auto-Mitigation**: The Pre-Flight Inspector displays `TOK:~XK/64K (pct%) +NF` plus a `GUARD:` breakdown when `OVER` or when a preset carries stale session history. Pressing **`[r]`** while `OVER` automatically bumps `Context Size` to the next fitting tier (and `GPU Tier` to `L40S` if `>262K` on an L4), while **`[o]`** toggles `one-shot` to drop prior turns and save credits.
-4. **Optional `Verify Cmd`**: Set a local check (e.g., `node --check <file>`, `python3 -m py_compile`, `npm run check`) to run automatically after patch application.
+2. **Attach local files with `Context Files`**: Press **`[p]`** (or `Space`/`Enter`) to open `fzf --multi` (`Tab` marks multiple files, `Enter` confirms). Attached files are packed as `=== FILE: <relpath> ===` blocks with automatic Git repo root detection.
+3. **Check the Pre-Flight Token Budget & Auto-Mitigation**: The Pre-Flight Inspector displays `TOK:~in+out/64K (pct%) +NF` plus a `GUARD:` breakdown when `OVER` or when a preset carries stale session history. Pressing **`[r]`** while `OVER` automatically bumps `Context Size` to the next fitting tier (and `GPU Tier` to `L40S` if `>262K` or `8bit` on a 24 GB GPU), while **`[o]`** toggles `one-shot` to drop prior turns and save credits.
+4. **Optional `Verify Cmd`**: Auto-inferred from attached files (or set manually, e.g., `node --check <file>`, `python3 -m py_compile`, `npm run check`) to run automatically after patch application.
 5. **Run (`[r]`) → Auto-Extract & Verify → Apply (`[a]`)**:
-   - On completion in `audit-diff` or `refactor-diff`, `4ndr0burst` extracts the fenced `diff` block into a sibling `.patch` file and dry-runs `git apply --check --recount --ignore-whitespace` (`--recount` fixes LLM hunk line-count drift automatically).
+   - On completion in `audit-diff` or `refactor-diff`, `4ndr0burst` extracts the fenced `diff` block into a sibling `.patch` file and dry-runs `git apply --check --recount --ignore-whitespace` (`--recount` fixes LLM hunk line-count drift automatically, with fail-closed hunk re-anchoring and a `.raw.patch` backup if line numbers drifted).
    - When the HUD shows **`PATCH OK [a]=apply`**, press **`[a]`** to apply the patch in the target repo and trigger `Verify Cmd`.
 6. **Warm/Cold Container Status**: The header bar polls `modal container list` asynchronously every 30s and displays `● HOT(N)` while a container is active or `○ COLD` once scaled to zero.
 
@@ -113,4 +116,4 @@ In default **`chat` mode**, completed partial output is already stored in your a
 
 ### Recovering from a Timeout (`ERR`)
 
-Failed/timed-out runs do **not** append to `session_001.json`. Press **`[C]`** *(Shift+C)* to grab the tail directly from the live console buffer, or press **`e`** in the console pane to open the output buffer in `nvim` and copy the last ~50 lines into your next prompt.
+Failed/timed-out runs do **not** append to `session_001.json`. Press **`[C]`** *(Shift+C)* to grab the tail directly from the live console buffer, or press **`O`** *(Shift+O)* in the console pane to open the output buffer in `nvim` and copy the last ~50 lines into your next prompt.

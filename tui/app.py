@@ -1,9 +1,9 @@
 """Unified tabbed Modal GPU TUI using prompt_toolkit + 3lectric6lass v1.2 tokens.
 
 Architecture:
-- Thin presentation layer over pure-stdlib core/{catalog,runner,io_helpers,theme_3lg}.py.
+- Thin presentation layer over pure-stdlib core/{catalog,io_helpers,llm_workbench,runner,theme_3lg}.py.
 - TrueColor 24-bit hex parity with 3lectric6lass_Spec_v1.2 (Kitty/Wayland native).
-- Custom ConsoleLexer renders model responses (> ...) in #15FFFF cyan vs. dim Modal logs.
+- Custom ConsoleLexer renders model responses (> ...) in #15FFFF cyan vs. neutral/dim Modal logs.
 - Modular HUD auto-expands the recessed console on run/stream ([z] toggles anytime).
 - Scrollable console via mouse wheel, click-to-focus, PgUp/PgDn anywhere, or [f] + j/k/Up/Down/g/G.
 """
@@ -11,19 +11,21 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
-import signal
 import shlex
 import shutil
+import signal
 import textwrap
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from core.catalog import (
     GPU_HOURLY_USD,
     ParamSpec,
+    PreconditionResult,
     RunnerEntry,
     TabSpec,
     build_command,
@@ -44,44 +46,76 @@ from core.io_helpers import (
 from core.llm_workbench import (
     L4_SAFE_CTX_MAX,
     PatchCheckResult,
-    find_latest_session,
-    next_ctx_tier,
-    parse_context_overflow,
-    render_session_transcript,
+    TokenEstimate,
     apply_verified_patch,
     auto_mitigate_llm_state,
     build_continuation_prompt,
     compose_llm_payload,
     estimate_preflight_tokens,
+    find_latest_session,
     format_compact_cmd_preview,
     infer_verify_command,
     load_presets,
+    next_ctx_tier,
+    parse_context_overflow,
     parse_warm_containers,
+    render_session_transcript,
     validate_llm_dispatch_inputs,
     verify_and_save_patch,
 )
-from core.runner import AsyncProcessRunner
-from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, WORDMARK, build_prompt_toolkit_style_dict
+from core.runner import AsyncProcessRunner, build_clean_env, strip_ansi
+from core.theme_3lg import (
+    BRAND_GLYPH,
+    SPEC_VERSION,
+    WORDMARK,
+    build_prompt_toolkit_style_dict,
+)
 
-_OK_FILE_RE = re.compile(r"^\[\d+/\d+\]\s+OK:\s+(\S+)")
+_OK_FILE_RE = re.compile(r"^\[\d+/\d+\]\s+OK:\s+(.+?)(?:\s+\(|$)")
 _FAIL_LINE_RE = re.compile(r"^\[\d+/\d+\]\s+FAIL(?::|\s+->)")
+_OUT_DIR_KV_RE = re.compile(r"(?:^|\|\s*)out=([^\s|][^|]*?)(?:\s*\||$)")
+_FINISHED_OK_WORDS = ("saved", "edited", "upscaled")
 
 
 def classify_console_line(line: str) -> str:
     """Map a console line to a 3lectric6lass v1.2 style class."""
     stripped = line.lstrip()
+    low = stripped.lower()
     if stripped.startswith("> ") or stripped == ">":
         return "class:console.model"
-    if stripped.startswith(("[ERROR]", "[VERIFY FAIL]", "Traceback", "ERR ", "RuntimeError", "TimeoutError")) or _FAIL_LINE_RE.match(
-        stripped
+    if (
+        stripped.startswith(
+            ("[ERROR]", "[VERIFY FAIL]", "--- DONE [ERR", "Traceback", "ERR ", "RuntimeError", "TimeoutError")
+        )
+        or _FAIL_LINE_RE.match(stripped)
     ):
         return "class:console.err"
-    if stripped.startswith(("[WARN]", "[PATCH WARN]", "[CREDIT-TIP]", "[PRESET]", "[CANCEL]", "[TIMEOUT]")):
+    if stripped.startswith(
+        ("[WARN]", "[PATCH WARN]", "[CREDIT-TIP]", "[CANCEL]", "[TIMEOUT]", "--- DONE [CANCELLED]")
+    ):
         return "class:console.warn"
     if (
-        stripped.startswith(("[SAVED]", "[AUTO-FIX]", "[PATCH OK]", "[PATCH APPLIED]", "[VERIFY PASS]", "[CONTINUE]", "[CHAT]", "[REPLY]", "[SESSION]", "Saved ", "--- DONE [OK]", "--- SESSION TRANSCRIPT:"))
+        stripped.startswith(
+            (
+                "[SAVED]",
+                "[AUTO-FIX]",
+                "[PATCH OK]",
+                "[PATCH APPLIED]",
+                "[VERIFY PASS]",
+                "[CONTINUE]",
+                "[CHAT]",
+                "[REPLY]",
+                "[SESSION]",
+                "[SYS]",
+                "[PATH]",
+                "[EDITOR]",
+                "[VERIFY]",
+                "--- DONE [OK]",
+                "--- SESSION TRANSCRIPT:",
+            )
+        )
         or _OK_FILE_RE.match(stripped)
-        or (stripped.startswith("Finished:") and "saved" in stripped.lower())
+        or (low.startswith("finished:") and any(w in low for w in _FINISHED_OK_WORDS))
     ):
         return "class:console.ok"
     if stripped.startswith(
@@ -96,13 +130,17 @@ def classify_console_line(line: str) -> str:
             "└──",
             "│",
             "[worker]",
+            "[INFO]",
+            "[USER #",
+            "[ASSISTANT #",
             "$ ",
             "--- RUN",
             "Job: ",
+            "Batch: ",
         )
     ):
         return "class:console.dim"
-    return "class:console"
+    return "class:console.stream"
 
 
 def detect_stage(line: str, current_stage: str) -> str:
@@ -117,7 +155,7 @@ def detect_stage(line: str, current_stage: str) -> str:
         return "EDITING"
     if "] upscaling " in low:
         return "UPSCALING"
-    if _OK_FILE_RE.match(stripped) or (low.startswith("finished:") and "saved" in low):
+    if _OK_FILE_RE.match(stripped) or (low.startswith("finished:") and any(w in low for w in _FINISHED_OK_WORDS)):
         return "SAVED"
     if "downloading" in low:
         return "DOWNLOADING"
@@ -137,11 +175,18 @@ def extract_saved_artifact(line: str, current_file: str, current_dir: str) -> tu
     stripped = line.strip()
     m = _OK_FILE_RE.match(stripped)
     if m:
-        current_file = m.group(1)
-    if "->" in stripped and ("saved" in stripped.lower() or "outputs" in stripped.lower()):
+        current_file = m.group(1).strip()
+    low = stripped.lower()
+    if "->" in stripped and any(w in low for w in ("saved", "edited", "upscaled", "outputs")):
         tail = stripped.split("->")[-1].strip()
-        if tail.startswith("/") or tail.startswith("~"):
+        if tail.startswith(("/", "~")):
             current_dir = tail
+    elif not current_dir:
+        m_out = _OUT_DIR_KV_RE.search(stripped)
+        if m_out:
+            cand = m_out.group(1).strip()
+            if cand.startswith(("/", "~")):
+                current_dir = cand
     return current_file, current_dir
 
 
@@ -173,10 +218,12 @@ def build_workbench_footer_tokens(
     *,
     has_llm_output: bool = False,
     has_verified_patch: bool = False,
+    tab_count: int = 4,
 ) -> list[tuple[str, str]]:
     """Build a clean, tab- and state-aware flat-etched footer bar."""
+    tab_range = f"1-{min(9, max(1, tab_count))}" if tab_count > 1 else "1"
     tokens: list[tuple[str, str]] = [
-        ("class:footer.key", " 1-4/Tab"), ("class:footer", " tabs "), ("class:footer.sep", "│"),
+        ("class:footer.key", f" {tab_range}/Tab"), ("class:footer", " tabs "), ("class:footer.sep", "│"),
     ]
     if tab_id == "llm":
         tokens.extend([
@@ -220,8 +267,10 @@ _NUMERIC_BOUNDS: dict[str, tuple[float, float]] = {
 }
 
 
-def validate_numeric_param(name: str, value: int | float) -> tuple[bool, str]:
+def validate_numeric_param(name: str, value: float) -> tuple[bool, str]:
     """Validate numeric parameter against its worker contract bounds."""
+    if not math.isfinite(value):
+        return False, f"[WARN] {name} must be a finite number (got {value})."
     bounds = _NUMERIC_BOUNDS.get(name)
     if bounds is None:
         return True, ""
@@ -255,6 +304,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
         from prompt_toolkit.application import Application, run_in_terminal
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.completion import Completer, PathCompleter
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.document import Document
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import (
@@ -282,7 +333,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         ) from exc
 
     class ConsoleLexer(Lexer):
-        """Colorize model responses in #15FFFF cyan and dim Modal lifecycle noise."""
+        """Colorize model responses in #15FFFF cyan and neutral/dim Modal lifecycle logs."""
 
         def lex_document(self, document: Any) -> Any:
             lines = document.lines
@@ -342,14 +393,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
     for t in tabs:
         for e in t.entries:
             st_init = initial_state_for_entry(e)
-            if t.tab_id == "llm":
+            if t.tab_id == "llm" and not resumed_startup_session:
                 for _p in e.params:
                     if _p.kind == "session" and _p.persist_path:
                         _latest = find_latest_session(Path(_p.persist_path))
                         if _latest is not None:
-                            st_init[_p.name] = str(_latest)
-                            resumed_startup_session = str(_latest)
-                            resumed_startup_transcript, _ = render_session_transcript(_latest)
+                            _rendered, _msg_count = render_session_transcript(_latest)
+                            if _rendered and _msg_count > 0:
+                                st_init[_p.name] = str(_latest)
+                                resumed_startup_session = str(_latest.expanduser())
+                                resumed_startup_transcript = _rendered
                         break
             state_by_entry[f"{t.tab_id}/{e.entry_id}"] = st_init
 
@@ -357,7 +410,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     editing_param: ParamSpec | None = None
 
     class _DynamicPathCompleter(Completer):
-        """Activate live filesystem PathCompleter whenever editing a path/session param."""
+        """Activate live filesystem PathCompleter whenever editing a path/session/files param."""
 
         def __init__(self) -> None:
             self._all_paths = PathCompleter(expanduser=True, only_directories=False)
@@ -365,6 +418,11 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
         def get_completions(self, document: Any, complete_event: Any) -> Any:
             if editing_param is None or editing_param.kind not in ("path", "session", "files"):
+                return
+            if editing_param.kind == "files" and "," in document.text_before_cursor:
+                tail = document.text_before_cursor.rsplit(",", 1)[1].lstrip()
+                sub_doc = Document(text=tail, cursor_position=len(tail))
+                yield from self._all_paths.get_completions(sub_doc, complete_event)
                 return
             comp = self._dirs_only if editing_param.name.endswith("_dir") else self._all_paths
             yield from comp.get_completions(document, complete_event)
@@ -377,15 +435,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
     console_expanded: bool = False
     app_ref: list[Any] = [None]
 
-    # Live run telemetry
+    # Live run telemetry & async lifecycle state
     run_started_at: float | None = None
     last_cost_usd: float | None = None
     last_rc: int | None = None
+    last_cancelled: bool = False
     op_stage: str = "IDLE"
     last_saved_file: str = ""
     last_saved_dir: str = ""
+    last_saved_tab_id: str = ""
     last_yank_note: str = ""
+    last_yank_at: float | None = None
     last_patch_result: PatchCheckResult | None = None
+    last_patch_verify_cmd: str = ""
     bloat_confirmed_sig: tuple[str, str, str, int] | None = None
     active_chat_session: str = resumed_startup_session
     auto_verify_cmd_val: str = ""
@@ -393,6 +455,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
     active_task: asyncio.Task[None] | None = None
     timer_task: asyncio.Task[None] | None = None
     warm_poll_task: asyncio.Task[None] | None = None
+    apply_task: asyncio.Task[None] | None = None
+    apply_in_flight: bool = False
+    shutting_down: bool = False
+
+    # Lightweight render-frame caches to avoid repeated disk I/O during rapid redraws/streaming
+    _token_est_cache: dict[str, Any] = {"key": None, "ts": 0.0, "val": None}
+    _precond_cache: dict[str, tuple[float, list[PreconditionResult]]] = {}
+    _cmd_preview_cache: dict[str, Any] = {"key": None, "ts": 0.0, "val": ""}
 
     llm_presets: dict[str, Any] = {}
     for t in tabs:
@@ -409,6 +479,77 @@ def run_tui(tabs: list[TabSpec]) -> int:
         lexer=ConsoleLexer(),
         style="class:console",
     )
+
+    def _norm_path_str(raw: Any) -> str:
+        s = str(raw or "").strip()
+        return str(Path(s).expanduser()) if s else ""
+
+    def _is_live_chat_reply(st: dict[str, Any]) -> bool:
+        if str(st.get("chat_mode", "chat")) != "chat":
+            return False
+        if str(st.get("context_files", "") or "").strip():
+            return False
+        if not active_chat_session:
+            return False
+        return _norm_path_str(st.get("session_file", "")) == _norm_path_str(active_chat_session)
+
+    def _cached_estimate_tokens(st: dict[str, Any]) -> TokenEstimate:
+        live_reply = _is_live_chat_reply(st)
+        now = time.monotonic()
+        state_key = (
+            str(st.get("preset", "general")),
+            str(st.get("chat_mode", "chat")),
+            str(st.get("session_file", "")),
+            str(st.get("context_files", "")),
+            str(st.get("prompt", "")),
+            str(st.get("system", "")),
+            str(st.get("ctx_size", 65536)),
+            str(st.get("max_tokens", 8192)),
+            str(st.get("gpu", "L4")),
+            str(st.get("quant", "3bit")),
+            live_reply,
+        )
+        if _token_est_cache["key"] == state_key and _token_est_cache["val"] is not None and (now - _token_est_cache["ts"]) < 0.5:
+            return cast(TokenEstimate, _token_est_cache["val"])
+        est = estimate_preflight_tokens(st, llm_presets, is_live_chat_reply=live_reply)
+        _token_est_cache["key"] = state_key
+        _token_est_cache["ts"] = now
+        _token_est_cache["val"] = est
+        return est
+
+    def _cached_preconditions(entry: RunnerEntry) -> list[PreconditionResult]:
+        ekey = f"{entry.tab_id}/{entry.entry_id}"
+        now = time.monotonic()
+        cached = _precond_cache.get(ekey)
+        if cached is not None and (now - cached[0]) < 2.0:
+            return cached[1]
+        res = check_preconditions(entry)
+        _precond_cache[ekey] = (now, res)
+        return res
+
+    def _cached_cmd_preview(entry: RunnerEntry, st: dict[str, Any]) -> str:
+        now = time.monotonic()
+        state_key = (
+            f"{entry.tab_id}/{entry.entry_id}",
+            tuple(sorted((k, repr(v)) for k, v in st.items())),
+        )
+        if _cmd_preview_cache["key"] == state_key and (now - _cmd_preview_cache["ts"]) < 0.5:
+            return str(_cmd_preview_cache["val"])
+        cmd, extra_env = build_command(
+            entry,
+            st,
+            materialize_files=False,
+            presets=llm_presets if entry.tab_id == "llm" else None,
+        )
+        preview = format_compact_cmd_preview(cmd, extra_env)
+        _cmd_preview_cache["key"] = state_key
+        _cmd_preview_cache["ts"] = now
+        _cmd_preview_cache["val"] = preview
+        return preview
+
+    def _invalidate_render_caches() -> None:
+        _token_est_cache["key"] = None
+        _cmd_preview_cache["key"] = None
 
     def is_console_active_now() -> bool:
         app_obj = app_ref[0]
@@ -431,6 +572,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
         if not e.params:
             return None
         return e.params[max(0, min(param_idx, len(e.params) - 1))]
+
+    def _set_console_text(text: str, *, cursor_position: int | None = None) -> None:
+        buf = console_area.buffer
+        if buf.selection_state is not None:
+            buf.exit_selection()
+        pos = len(text) if cursor_position is None else max(0, min(cursor_position, len(text)))
+        buf.set_document(
+            Document(text=text, cursor_position=pos),
+            bypass_readonly=True,
+        )
 
     def append_console(line: str, *, follow: bool = True) -> None:
         doc = console_area.buffer.document
@@ -462,6 +613,21 @@ def run_tui(tabs: list[TabSpec]) -> int:
         rate = GPU_HOURLY_USD.get(gpu)
         return gpu, (f"${rate:.2f}/hr" if rate is not None else "var/hr")
 
+    def _active_yank_note() -> str:
+        nonlocal last_yank_note, last_yank_at
+        if last_yank_note and last_yank_at is not None and (time.monotonic() - last_yank_at) > 6.0:
+            last_yank_note = ""
+            last_yank_at = None
+        return last_yank_note
+
+    def _has_llm_output() -> bool:
+        if last_saved_tab_id == "llm" and bool(last_saved_file):
+            return True
+        if active_chat_session:
+            return True
+        tail_lines = console_area.buffer.text.splitlines()[-200:]
+        return any(ln.startswith("> ") and ln[2:].strip() for ln in tail_lines)
+
     # --- Renderers (3lectric6lass v1.2) ---
 
     def render_header() -> list[tuple[str, str]]:
@@ -469,13 +635,18 @@ def run_tui(tabs: list[TabSpec]) -> int:
         st = current_state()
         gpu, rate = active_gpu_label(e, st)
         elapsed_str = f"{time.monotonic() - run_started_at:05.1f}s" if run_started_at is not None else "000.0s"
-        cost_str = f"${last_cost_usd:.4f}" if last_cost_usd is not None else "$0.0000"
-        if runner.is_running:
+        is_job_active = runner.is_running or (active_task is not None and not active_task.done())
+        if is_job_active:
             state_badge = ("class:header.stage", f" [{op_stage} {elapsed_str}] ")
+        elif last_cancelled:
+            state_badge = ("class:header.warn", " [CANCELLED] ")
         elif last_rc is None:
             state_badge = ("class:header.ok", f" [{op_stage}] ")
         elif last_rc == 0:
-            state_badge = ("class:header.ok", f" [OK rc=0 | {cost_str}] ")
+            if last_cost_usd is not None:
+                state_badge = ("class:header.ok", f" [OK rc=0 | ${last_cost_usd:.4f}] ")
+            else:
+                state_badge = ("class:header.ok", " [OK rc=0] ")
         else:
             state_badge = ("class:header.err", f" [ERR rc={last_rc}] ")
         warm_badge: tuple[str, str] | None = None
@@ -483,7 +654,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if warm_containers_count > 0:
                 warm_badge = ("class:header.stage", f"● HOT({warm_containers_count}) ")
             else:
-                warm_badge = ("class:header.err", "○ COLD ")
+                warm_badge = ("class:header.meta", "○ COLD ")
         parts: list[tuple[str, str]] = [
             ("class:header.glyph", f" {BRAND_GLYPH} "),
             ("class:header.wordmark", f"{WORDMARK} "),
@@ -502,8 +673,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
         e = current_entry()
         st = current_state()
         prompt_val = str(st.get("prompt", "")).strip()
-        prompt_snip = (prompt_val.splitlines()[0][:36] + "...") if len(prompt_val) > 36 else (prompt_val or "")
-        saved_path = format_saved_path(last_saved_file, last_saved_dir)
+        if prompt_val:
+            first_line = prompt_val.splitlines()[0]
+            prompt_snip = (first_line[:36] + "...") if (len(first_line) > 36 or "\n" in prompt_val) else first_line
+        else:
+            prompt_snip = ""
+        saved_path = format_saved_path(last_saved_file, last_saved_dir) if last_saved_tab_id == e.tab_id else ""
+        yank_note = _active_yank_note()
         parts: list[tuple[str, str]] = [
             ("class:frame.label.active", f" // {e.name} "),
             ("class:param.key", "│ "),
@@ -512,15 +688,15 @@ def run_tui(tabs: list[TabSpec]) -> int:
         ]
         if prompt_snip:
             parts.append(("class:param.key", f"prompt: {prompt_snip}  "))
-        if last_yank_note:
-            parts.append(("class:badge.ok", f" {last_yank_note} "))
+        if yank_note:
+            parts.append(("class:badge.ok", f" {yank_note} "))
             parts.append(("class:panel", " "))
-        if last_patch_result is not None and last_patch_result.ok:
+        if e.tab_id == "llm" and last_patch_result is not None and last_patch_result.ok:
             parts.append(("class:badge.ok", " PATCH OK [a]=apply "))
             parts.append(("class:panel", " "))
         if saved_path:
             parts.append(("class:badge.ok", f" SAVED: {saved_path} "))
-        elif not last_yank_note:
+        elif not yank_note:
             if e.tab_id == "llm":
                 parts.append(("class:param.key", "[gg/G] top/end · [v/V] visual · [y] yank · [e] reply · [O] transcript · [r] send · [C] cont · [Esc] back"))
             else:
@@ -601,13 +777,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     out.append(("class:tab.inactive", f"{pid:<24}\n"))
 
             out.append(("class:param.key", "\n // PRESET USAGE\n"))
-            est = estimate_preflight_tokens(st, llm_presets)
-            is_live_chat_reply = (
-                est.file_count == 0
-                and bool(active_chat_session)
-                and str(st.get("session_file", "")) == active_chat_session
-            )
-            if est.session_bloat_warn and not is_live_chat_reply:
+            est = _cached_estimate_tokens(st)
+            if est.session_bloat_warn and not _is_live_chat_reply(st):
                 out.append(("class:badge.warn", f" ! +{est.session_tokens / 1000:.1f}K prior sess tok\n"))
             for k_tok, k_desc in (
                 ("[n]", " new chat session"),
@@ -673,6 +844,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 out.append(("class:param.val", f"{val_str}\n"))
         return out
 
+    def _workbench_cursor_position() -> Point:
+        e = current_entry()
+        if not e.params:
+            return Point(0, 0)
+        sel_idx = max(0, min(param_idx, len(e.params) - 1))
+        extra = 1 if (sel_idx == len(e.params) - 1 and e.params[sel_idx].help_text) else 0
+        return Point(0, 3 + sel_idx + extra)
+
     def _etched_tag(out: list[tuple[str, str]], cls: str, label: str) -> None:
         out.append(("class:badge.edge", "╱"))
         out.append((cls, f" {label} "))
@@ -691,26 +870,27 @@ def run_tui(tabs: list[TabSpec]) -> int:
         for flag in e.flags:
             _etched_tag(out, "class:badge.cold", flag)
 
-        est = estimate_preflight_tokens(st, llm_presets) if e.tab_id == "llm" else None
+        est = _cached_estimate_tokens(st) if e.tab_id == "llm" else None
         if est is not None:
             tok_in = f"{est.input_tokens / 1000:.1f}K" if est.input_tokens >= 1000 else str(est.input_tokens)
-            tok_out = f"{est.max_tokens / 1000:.0f}K" if est.max_tokens >= 1000 else str(est.max_tokens)
-            tok_ctx = f"{est.ctx_size / 1000:.0f}K" if est.ctx_size >= 1000 else str(est.ctx_size)
+            tok_out = f"{est.max_tokens // 1024}K" if est.max_tokens >= 1024 else str(est.max_tokens)
+            tok_ctx = f"{est.ctx_size // 1024}K" if est.ctx_size >= 1024 else str(est.ctx_size)
             tok_cls = "class:badge.ok" if est.status == "OK" else ("class:badge.warn" if est.status == "WARN" else "class:badge.err")
             files_tag = f" +{est.file_count}F" if est.file_count else ""
             _etched_tag(out, tok_cls, f"TOK:~{tok_in}+{tok_out}/{tok_ctx} ({est.pct:.0f}%){files_tag}")
 
         out.append(("class:param.key", "\n CHECKS: "))
-        for res in check_preconditions(e):
+        for res in _cached_preconditions(e):
             _etched_tag(out, "class:badge.ok" if res.ok else "class:badge.warn", f"{'OK' if res.ok else 'WARN'} {res.label}")
 
         if est is not None and est.mitigation_summary:
-            m_cls = "class:badge.err" if est.status == "OVER" else "class:badge.warn"
-            out.append(("class:param.key", "\n GUARD:  "))
-            out.append((m_cls, est.mitigation_summary))
+            hide_bloat_only = _is_live_chat_reply(st) and est.status != "OVER" and est.session_bloat_warn
+            if not hide_bloat_only:
+                m_cls = "class:badge.err" if est.status == "OVER" else "class:badge.warn"
+                out.append(("class:param.key", "\n GUARD:  "))
+                out.append((m_cls, est.mitigation_summary))
 
-        cmd, extra_env = build_command(e, st, materialize_files=False)
-        compact_preview = format_compact_cmd_preview(cmd, extra_env)
+        compact_preview = _cached_cmd_preview(e, st)
         out.append(("class:param.key", "\n EXEC:   "))
         out.append(("class:cmd.preview", compact_preview))
         return out
@@ -756,8 +936,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
         return build_workbench_footer_tokens(
             e.tab_id,
             bool(e.params),
-            has_llm_output=(e.tab_id == "llm" and (bool(last_saved_file) or last_rc == 0)),
-            has_verified_patch=(last_patch_result is not None and last_patch_result.ok),
+            has_llm_output=(e.tab_id == "llm" and _has_llm_output()),
+            has_verified_patch=(e.tab_id == "llm" and last_patch_result is not None and last_patch_result.ok),
+            tab_count=len(tabs),
         )
 
     def console_title() -> str:
@@ -782,13 +963,19 @@ def run_tui(tabs: list[TabSpec]) -> int:
         style="class:panel",
     )
     workbench_win = Window(
-        content=FormattedTextControl(render_workbench, focusable=True, show_cursor=False),
+        content=FormattedTextControl(
+            render_workbench,
+            get_cursor_position=_workbench_cursor_position,
+            focusable=True,
+            show_cursor=False,
+        ),
         height=Dimension(min=10, weight=2),
         style="class:panel",
     )
     inspector_win = Window(
         content=FormattedTextControl(render_inspector),
-        height=5,
+        height=Dimension(min=4, preferred=5, max=7),
+        wrap_lines=True,
         style="class:panel",
     )
     footer_win = Window(content=FormattedTextControl(render_footer), height=1, style="class:footer")
@@ -871,17 +1058,59 @@ def run_tui(tabs: list[TabSpec]) -> int:
     console_active = not_editing & is_console_focused
 
     def _set_console_focus(app: Any, enabled: bool) -> None:
+        nonlocal console_expanded
         if enabled:
             app.layout.focus(console_area)
         else:
+            console_expanded = False
             app.layout.focus(workbench_win)
 
     def _switch_tab(app: Any, new_idx: int) -> None:
-        nonlocal tab_idx, param_idx, console_expanded
+        nonlocal tab_idx, param_idx, last_yank_note, last_yank_at
         tab_idx = new_idx % len(tabs)
         param_idx = 0
-        console_expanded = False
+        last_yank_note = ""
+        last_yank_at = None
         _set_console_focus(app, False)
+
+    async def _terminate_proc_group(proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    return
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+    def _run_terminal_action(app: Any, fn: Any, *, restore_workbench: bool = False) -> None:
+        async def _runner() -> None:
+            try:
+                await run_in_terminal(fn)
+            except Exception as exc:  # noqa: BLE001
+                append_console(f"[ERROR] Terminal action failed: {exc}")
+            finally:
+                _invalidate_render_caches()
+                if restore_workbench:
+                    _set_console_focus(app, False)
+                app.invalidate()
+
+        asyncio.create_task(_runner())
 
     @kb.add("tab", filter=not_editing)
     def _next_tab(event: Any) -> None:
@@ -909,12 +1138,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("escape", filter=console_active)
     def _unfocus_console(event: Any) -> None:
-        nonlocal console_expanded
         if console_area.buffer.selection_state is not None:
             console_area.buffer.exit_selection()
             return
-        if console_expanded:
-            console_expanded = False
         _set_console_focus(event.app, False)
 
     # Always-available console paging (works even while Workbench is focused)
@@ -926,7 +1152,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
     def _console_pgdn(event: Any) -> None:
         scroll_console(12)
 
-    # Console-focused bindings: j/k/arrows, g/gg/G, v/V, i, y (plus lf-style e)
+    # Console-focused bindings: j/k/arrows, g/gg/G, v/V, i, y (plus e reply / O nvim)
     @kb.add("j", filter=console_active)
     @kb.add("down", filter=console_active)
     def _console_down(event: Any) -> None:
@@ -972,29 +1198,42 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     @kb.add("i", filter=console_active)
     def _console_insert_workbench(event: Any) -> None:
-        nonlocal console_expanded
         if console_area.buffer.selection_state is not None:
             console_area.buffer.exit_selection()
-        console_expanded = False
         _set_console_focus(event.app, False)
 
     @kb.add("y", filter=console_active)
     def _console_yank(event: Any) -> None:
-        nonlocal last_yank_note
+        nonlocal last_yank_note, last_yank_at
         buf = console_area.buffer
         if buf.selection_state is not None:
-            text = buf.copy_selection().text
+            raw_sel = buf.copy_selection().text
+            trailing_nl = "\n" if raw_sel.endswith("\n") else ""
+            stripped_lines = [ln.removeprefix("> ") for ln in raw_sel.splitlines()]
+            text = "\n".join(stripped_lines) + trailing_nl
             label = "selection"
         else:
             line = buf.document.current_line
-            text = line[2:] if line.startswith("> ") else line
+            text = line.removeprefix("> ")
             label = "line"
         if not text:
             last_yank_note = "YANK: empty"
+            last_yank_at = time.monotonic()
             return
         event.app.clipboard.set_text(text)
-        ok, backend = copy_to_clipboard(text)
-        last_yank_note = f"YANKED {label} ({len(text)}c via {backend})" if ok else f"YANKED {label} ({len(text)}c)"
+        last_yank_note = f"YANKED {label} ({len(text)}c)"
+        last_yank_at = time.monotonic()
+        app_obj = event.app
+
+        async def _copy_sys() -> None:
+            nonlocal last_yank_note, last_yank_at
+            ok, backend = await asyncio.to_thread(copy_to_clipboard, text)
+            if ok:
+                last_yank_note = f"YANKED {label} ({len(text)}c via {backend})"
+                last_yank_at = time.monotonic()
+                app_obj.invalidate()
+
+        asyncio.create_task(_copy_sys())
 
     @kb.add("m", filter=not_editing)
     def _cycle_model(event: Any) -> None:
@@ -1027,8 +1266,32 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if len(t.entries) > 1:
                 entry_idx_by_tab[t.tab_id] = (entry_idx_by_tab.get(t.tab_id, 0) - 1) % len(t.entries)
 
-    def _open_editor_for(param: ParamSpec) -> None:
+    def _sync_verify_cmd_for_context_files(st: dict[str, Any], raw_files: str) -> None:
+        nonlocal auto_verify_cmd_val
+        cur_vc = str(st.get("verify_cmd", "") or "").strip()
+        if not cur_vc or cur_vc == auto_verify_cmd_val:
+            inferred = infer_verify_command(raw_files)
+            st["verify_cmd"] = inferred
+            auto_verify_cmd_val = inferred
+            if inferred:
+                append_console(f"[VERIFY] Auto-set Verify Cmd -> {inferred}")
+            elif cur_vc:
+                append_console("[VERIFY] Cleared auto-inferred Verify Cmd.")
+
+    def _sync_session_selection(raw_session: str) -> None:
+        nonlocal bloat_confirmed_sig, active_chat_session
+        bloat_confirmed_sig = None
+        cleaned = raw_session.strip()
+        if not cleaned:
+            active_chat_session = ""
+            return
+        loaded = _load_session_transcript(Path(cleaned), expand=False)
+        if not loaded:
+            active_chat_session = ""
+
+    def _open_editor_for(app: Any, param: ParamSpec) -> None:
         st = current_state()
+        entry = current_entry()
         current_text = str(st.get(param.name, ""))
 
         def _do_edit() -> None:
@@ -1036,33 +1299,40 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if changed:
                 st[param.name] = updated.strip()
                 if param.kind == "system_editor" and param.persist_path:
-                    atomic_write_text(Path(param.persist_path), st[param.name] + ("\n" if st[param.name] else ""))
-                    append_console(f"[SYS] Saved system prompt -> {param.persist_path} ({len(st[param.name])} chars)")
+                    try:
+                        atomic_write_text(Path(param.persist_path), st[param.name] + ("\n" if st[param.name] else ""))
+                        append_console(f"[SYS] Saved system prompt -> {param.persist_path} ({len(st[param.name])} chars)")
+                    except OSError as exc:
+                        append_console(f"[ERROR] Failed to persist system prompt: {exc}")
                 else:
-                    if current_entry().tab_id == "llm" and param.name == "prompt" and st[param.name]:
+                    if entry.tab_id == "llm" and param.name == "prompt" and st[param.name]:
                         append_console(f"[REPLY] Draft ready ({len(st[param.name])} chars) — press [r] to send.")
                     else:
                         append_console(f"[EDITOR] Updated {param.label} ({len(st[param.name])} chars)")
 
-        run_in_terminal(_do_edit)
+        _run_terminal_action(app, _do_edit)
 
     @kb.add("enter", filter=workbench_active)
     @kb.add(" ", filter=workbench_active)
     def _activate_param(event: Any) -> None:
-        nonlocal editing_param
+        nonlocal bloat_confirmed_sig
         p = current_param()
         if p is None:
             return
         st = current_state()
         if p.kind == "bool":
             st[p.name] = not bool(st.get(p.name, False))
+            _invalidate_render_caches()
         elif p.kind == "choice" and p.choices:
             cur = str(st.get(p.name, p.default))
             idx = p.choices.index(cur) if cur in p.choices else -1
             new_val = p.choices[(idx + 1) % len(p.choices)]
             st[p.name] = new_val
+            if p.name in ("preset", "chat_mode"):
+                bloat_confirmed_sig = None
+            _invalidate_render_caches()
         elif p.kind in ("editor", "system_editor"):
-            _open_editor_for(p)
+            _open_editor_for(event.app, p)
         elif p.kind in ("files", "path") and has_fzf():
             _open_path_picker(event.app, p)
         else:
@@ -1079,7 +1349,6 @@ def run_tui(tabs: list[TabSpec]) -> int:
             edit_buffer.start_completion(select_first=False)
 
     def _open_path_picker(app: Any, param: ParamSpec) -> None:
-        nonlocal editing_param
         if not has_fzf():
             append_console("[INFO] fzf not found on PATH — using inline PathCompleter (press Tab).")
             _start_inline_edit(app, param)
@@ -1090,35 +1359,29 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
         def _do_pick() -> None:
             nonlocal editing_param
-            if param.kind == "files":
-                picked, selected = pick_paths_with_fzf(
-                    cur_val,
-                    prompt_label=param.label.upper(),
-                )
-            else:
-                picked, selected = pick_path_with_fzf(
-                    cur_val,
-                    dirs_only=dirs_only,
-                    prompt_label=param.label.upper(),
-                )
-            if picked:
-                nonlocal auto_verify_cmd_val
-                st[param.name] = selected
-                append_console(f"[PATH] {param.label} -> {selected}")
-                if param.kind == "session":
-                    _load_session_transcript(Path(selected), expand=False)
-                if param.name == "context_files":
-                    cur_vc = str(st.get("verify_cmd", "") or "").strip()
-                    if not cur_vc or cur_vc == auto_verify_cmd_val:
-                        inferred = infer_verify_command(selected)
-                        if inferred:
-                            st["verify_cmd"] = inferred
-                            auto_verify_cmd_val = inferred
-                            append_console(f"[VERIFY] Auto-set Verify Cmd -> {inferred}")
-            editing_param = None
+            try:
+                if param.kind == "files":
+                    picked, selected = pick_paths_with_fzf(
+                        cur_val,
+                        prompt_label=param.label.upper(),
+                    )
+                else:
+                    picked, selected = pick_path_with_fzf(
+                        cur_val,
+                        dirs_only=dirs_only,
+                        prompt_label=param.label.upper(),
+                    )
+                if picked:
+                    st[param.name] = selected
+                    append_console(f"[PATH] {param.label} -> {selected}")
+                    if param.kind == "session":
+                        _sync_session_selection(selected)
+                    if param.name == "context_files":
+                        _sync_verify_cmd_for_context_files(st, selected)
+            finally:
+                editing_param = None
 
-        run_in_terminal(_do_pick)
-        _set_console_focus(app, False)
+        _run_terminal_action(app, _do_pick, restore_workbench=True)
 
     @kb.add("tab", filter=is_editing)
     def _inline_complete_next(event: Any) -> None:
@@ -1178,17 +1441,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 except ValueError:
                     append_console(f"[WARN] Invalid float for {editing_param.label}: {raw!r}")
             else:
-                nonlocal auto_verify_cmd_val
                 st[editing_param.name] = raw
+                if editing_param.kind == "session":
+                    _sync_session_selection(raw)
                 if editing_param.name == "context_files":
-                    cur_vc = str(st.get("verify_cmd", "") or "").strip()
-                    if not cur_vc or cur_vc == auto_verify_cmd_val:
-                        inferred = infer_verify_command(raw)
-                        if inferred:
-                            st["verify_cmd"] = inferred
-                            auto_verify_cmd_val = inferred
-                            append_console(f"[VERIFY] Auto-set Verify Cmd -> {inferred}")
+                    _sync_verify_cmd_for_context_files(st, raw)
             editing_param = None
+            _invalidate_render_caches()
         _set_console_focus(event.app, False)
 
     @kb.add("escape", filter=is_editing)
@@ -1199,18 +1458,18 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     _TEXT_SUFFIXES = {".md", ".txt", ".json", ".log", ".toml", ".py", ".yaml", ".yml", ".sh", ".csv"}
 
-    def _open_console_in_nvim() -> None:
-        saved = format_saved_path(last_saved_file, last_saved_dir)
+    def _open_console_in_nvim(app: Any) -> None:
+        saved = format_saved_path(last_saved_file, last_saved_dir) if last_saved_tab_id == current_entry().tab_id else ""
         saved_p = Path(saved).expanduser() if saved else None
         if saved_p is not None and saved_p.is_file() and saved_p.suffix.lower() in _TEXT_SUFFIXES:
-            run_in_terminal(lambda: open_file_in_editor(saved_p))
+            _run_terminal_action(app, lambda: open_file_in_editor(saved_p))
         else:
             snapshot = console_area.buffer.text
-            run_in_terminal(lambda: open_text_in_editor_scratch(snapshot, suffix=".md"))
+            _run_terminal_action(app, lambda: open_text_in_editor_scratch(snapshot, suffix=".md"))
 
     @kb.add("O", filter=not_editing & is_console_focused)
     def _open_transcript_in_nvim(event: Any) -> None:
-        _open_console_in_nvim()
+        _open_console_in_nvim(event.app)
 
     @kb.add("e", filter=not_editing)
     def _quick_editor(event: Any) -> None:
@@ -1218,34 +1477,34 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if current_entry().tab_id == "llm":
                 for p in current_entry().params:
                     if p.kind == "editor":
-                        _open_editor_for(p)
+                        _open_editor_for(event.app, p)
                         return
-            _open_console_in_nvim()
+            _open_console_in_nvim(event.app)
             return
         sel = current_param()
         st = current_state()
         if sel is not None:
             if sel.kind in ("editor", "system_editor"):
-                _open_editor_for(sel)
+                _open_editor_for(event.app, sel)
                 return
             if sel.kind in ("path", "session"):
                 cand = str(st.get(sel.name, "")).strip()
                 if cand:
                     cp = Path(cand).expanduser()
                     if cp.is_file() and cp.suffix.lower() in _TEXT_SUFFIXES:
-                        run_in_terminal(lambda: open_file_in_editor(cp))
+                        _run_terminal_action(event.app, lambda: open_file_in_editor(cp))
                         return
         for p in current_entry().params:
             if p.kind == "editor":
-                _open_editor_for(p)
+                _open_editor_for(event.app, p)
                 return
-        _open_console_in_nvim()
+        _open_console_in_nvim(event.app)
 
     @kb.add("s", filter=not_editing)
     def _quick_sys_editor(event: Any) -> None:
         for p in current_entry().params:
             if p.kind == "system_editor":
-                _open_editor_for(p)
+                _open_editor_for(event.app, p)
                 return
         append_console("[INFO] Active model has no persisted system prompt field.")
 
@@ -1256,9 +1515,15 @@ def run_tui(tabs: list[TabSpec]) -> int:
             if p.kind == "system_editor":
                 st[p.name] = ""
                 if p.persist_path:
-                    atomic_write_text(Path(p.persist_path), "")
+                    try:
+                        atomic_write_text(Path(p.persist_path), "")
+                    except OSError as exc:
+                        append_console(f"[ERROR] Failed to clear system prompt file: {exc}")
+                        return
+                _invalidate_render_caches()
                 append_console("[SYS] Cleared system prompt (default empty).")
                 return
+        append_console("[INFO] Active model has no persisted system prompt field.")
 
     @kb.add("o", filter=not_editing)
     def _toggle_oneshot(event: Any) -> None:
@@ -1269,6 +1534,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             append_console("[INFO] Active model has no chat/one-shot mode toggle.")
             return
         st["chat_mode"] = "one-shot" if st.get("chat_mode") == "chat" else "chat"
+        _invalidate_render_caches()
         append_console(f"[SESSION] Session Mode -> {st['chat_mode']}")
 
     def _load_session_transcript(sess_path: Path, *, expand: bool = True, app: Any = None) -> bool:
@@ -1278,11 +1544,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
             append_console(f"[INFO] Session {sess_path.name} is empty (no prior turns yet).")
             return False
         active_chat_session = str(sess_path.expanduser())
-        doc = console_area.buffer.document
-        console_area.buffer.set_document(
-            type(doc)(text=rendered + "\n", cursor_position=len(rendered) + 1),
-            bypass_readonly=True,
-        )
+        _set_console_text(rendered + "\n")
         if expand and app is not None:
             console_expanded = True
             _set_console_focus(app, True)
@@ -1304,108 +1566,140 @@ def run_tui(tabs: list[TabSpec]) -> int:
     @kb.add("n", filter=not_editing)
     def _new_session(event: Any) -> None:
         nonlocal bloat_confirmed_sig, active_chat_session
-        bloat_confirmed_sig = None
-        active_chat_session = ""
+        nonlocal last_saved_file, last_saved_dir, last_saved_tab_id, last_patch_result, last_patch_verify_cmd
         st = current_state()
         for p in current_entry().params:
             if p.kind == "session" and p.persist_path:
+                bloat_confirmed_sig = None
+                active_chat_session = ""
+                if last_saved_tab_id == "llm":
+                    last_saved_file = ""
+                    last_saved_dir = ""
+                    last_saved_tab_id = ""
+                last_patch_result = None
+                last_patch_verify_cmd = ""
                 nxt = next_numbered_path(Path(p.persist_path), "session", ".json")
                 st[p.name] = str(nxt)
-                doc = console_area.buffer.document
+                _invalidate_render_caches()
                 msg = f"[SESSION] Switched to fresh session -> {nxt}\n"
-                console_area.buffer.set_document(
-                    type(doc)(text=msg, cursor_position=len(msg)),
-                    bypass_readonly=True,
-                )
+                _set_console_text(msg)
                 return
         append_console("[INFO] Active model does not use rolling chat sessions.")
 
     @kb.add("c", filter=not_editing)
     def _clear_console(event: Any) -> None:
-        doc = console_area.buffer.document
-        console_area.buffer.set_document(type(doc)(text="", cursor_position=0), bypass_readonly=True)
+        nonlocal last_yank_note, last_yank_at
+        last_yank_note = ""
+        last_yank_at = None
+        _set_console_text("", cursor_position=0)
 
     @kb.add("C", filter=not_editing)
     def _continue_llm_output(event: Any) -> None:
-        nonlocal console_expanded
         e = current_entry()
         if e.tab_id != "llm":
             append_console("[INFO] [C] Continue is available on the LLM tab.")
             return
         st = current_state()
-        saved = format_saved_path(last_saved_file, last_saved_dir)
-        saved_p = Path(saved).expanduser() if saved else None
-        sess_raw = str(st.get("session_file", "") or "").strip()
+        saved_p: Path | None = None
+        if last_saved_tab_id == "llm":
+            saved = format_saved_path(last_saved_file, last_saved_dir)
+            if saved:
+                cand = Path(saved).expanduser()
+                if cand.is_file() and cand.suffix.lower() in _TEXT_SUFFIXES:
+                    saved_p = cand
+        is_chat = str(st.get("chat_mode", "chat")) == "chat"
+        sess_raw = str(st.get("session_file", "") or "").strip() if is_chat else ""
         sess_p = Path(sess_raw).expanduser() if sess_raw else None
         cont_prompt = build_continuation_prompt(saved_p, console_text=console_area.buffer.text, session_path=sess_p)
         st["prompt"] = cont_prompt
-        console_expanded = False
+        _invalidate_render_caches()
         _set_console_focus(event.app, False)
-        append_console("[CONTINUE] Anchored continuation prompt loaded on active session — press [r] to run or [e] to edit.")
+        scope = "active session" if is_chat else "one-shot mode"
+        append_console(f"[CONTINUE] Anchored continuation prompt loaded ({scope}) — press [r] to run or [e] to edit.")
 
     @kb.add("a", filter=not_editing)
     def _apply_verified_patch(event: Any) -> None:
-        if last_patch_result is None or not last_patch_result.patch_path:
+        nonlocal apply_task, apply_in_flight, last_patch_result, last_patch_verify_cmd
+        if current_entry().tab_id != "llm":
+            append_console("[INFO] [a] Apply patch is available on the LLM tab.")
+            return
+        if apply_in_flight:
+            append_console("[WARN] Patch apply/verify already in progress. Press [x] to cancel first.")
+            return
+        patch_res = last_patch_result
+        if patch_res is None or not patch_res.patch_path:
             append_console("[INFO] No extracted .patch available to apply yet.")
             return
-        if not last_patch_result.ok:
-            append_console(f"[PATCH WARN] Last patch failed dry-run ({last_patch_result.detail}). Saved at {last_patch_result.patch_path}")
+        if not patch_res.ok:
+            append_console(f"[PATCH WARN] Last patch failed dry-run ({patch_res.detail}). Saved at {patch_res.patch_path}")
             return
         st = current_state()
-        verify_cmd = str(st.get("verify_cmd", "") or "").strip()
-        if not verify_cmd:
-            verify_cmd = infer_verify_command(str(st.get("context_files", "") or ""))
-        app = event.app
+        verify_cmd = (
+            str(st.get("verify_cmd", "") or "").strip()
+            or last_patch_verify_cmd
+            or infer_verify_command(str(st.get("context_files", "") or ""))
+        )
+        app_obj = event.app
+        apply_in_flight = True
 
         async def _do_apply() -> None:
-            ok, msg = await asyncio.to_thread(apply_verified_patch, last_patch_result)
-            if ok:
-                append_console(f"[PATCH APPLIED] {msg}")
-                if verify_cmd:
-                    append_console(f"$ {verify_cmd}")
-                    cwd = str(last_patch_result.repo_root or Path.cwd())
-                    proc = await asyncio.create_subprocess_shell(
-                        verify_cmd,
-                        cwd=cwd,
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    try:
-                        out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120.0)
-                        for ln in out_bytes.decode("utf-8", errors="replace").splitlines():
-                            if ln.strip():
-                                append_console(ln)
-                        if proc.returncode == 0:
-                            append_console(f"[VERIFY PASS] {verify_cmd}")
-                        else:
-                            append_console(f"[VERIFY FAIL] rc={proc.returncode}: {verify_cmd}")
-                    except asyncio.TimeoutError:
+            nonlocal apply_task, apply_in_flight, last_patch_result, last_patch_verify_cmd
+            try:
+                ok, msg = await asyncio.to_thread(apply_verified_patch, patch_res)
+                if ok:
+                    if last_patch_result is patch_res:
+                        last_patch_result = None
+                        last_patch_verify_cmd = ""
+                    append_console(f"[PATCH APPLIED] {msg}")
+                    if verify_cmd:
+                        append_console(f"$ {verify_cmd}")
+                        cwd = str(patch_res.repo_root or Path.cwd())
+                        proc = await asyncio.create_subprocess_shell(
+                            verify_cmd,
+                            cwd=cwd,
+                            stdin=asyncio.subprocess.DEVNULL,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.STDOUT,
+                            env=build_clean_env(),
+                            start_new_session=True,
+                        )
                         try:
-                            os.killpg(proc.pid, signal.SIGTERM)
-                        except (ProcessLookupError, PermissionError):
-                            proc.terminate()
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=3.0)
-                        except asyncio.TimeoutError:
-                            try:
-                                os.killpg(proc.pid, signal.SIGKILL)
-                            except (ProcessLookupError, PermissionError):
-                                proc.kill()
-                            await proc.wait()
-                        append_console(f"[VERIFY FAIL] Timed out after 120s: {verify_cmd}")
-            else:
-                append_console(f"[ERROR] {msg}")
-            app.invalidate()
+                            out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=120.0)
+                            for raw_ln in out_bytes.decode("utf-8", errors="replace").splitlines():
+                                ln = strip_ansi(raw_ln)
+                                if ln.strip():
+                                    append_console(ln)
+                            if proc.returncode == 0:
+                                append_console(f"[VERIFY PASS] {verify_cmd}")
+                            else:
+                                append_console(f"[VERIFY FAIL] rc={proc.returncode}: {verify_cmd}")
+                        except TimeoutError:
+                            await _terminate_proc_group(proc)
+                            append_console(f"[VERIFY FAIL] Timed out after 120s: {verify_cmd}")
+                        except asyncio.CancelledError:
+                            await _terminate_proc_group(proc)
+                            append_console(f"[CANCEL] Cancelled verification command: {verify_cmd}")
+                            raise
+                else:
+                    append_console(f"[ERROR] {msg}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                append_console(f"[ERROR] Patch apply/verify failed: {exc}")
+            finally:
+                apply_in_flight = False
+                apply_task = None
+                app_obj.invalidate()
 
-        asyncio.create_task(_do_apply())
+        apply_task = asyncio.create_task(_do_apply())
 
     @kb.add("r", filter=not_editing)
     def _run_active(event: Any) -> None:
-        nonlocal active_task, timer_task, run_started_at, last_cost_usd, last_rc
-        nonlocal op_stage, last_saved_file, last_saved_dir, console_expanded, last_patch_result
-        if runner.is_running:
+        nonlocal active_task, timer_task, run_started_at, last_cost_usd, last_rc, last_cancelled
+        nonlocal op_stage, last_saved_file, last_saved_dir, last_saved_tab_id
+        nonlocal console_expanded, last_patch_result, last_patch_verify_cmd
+        nonlocal last_yank_note, last_yank_at, bloat_confirmed_sig
+        if runner.is_running or (active_task is not None and not active_task.done()):
             append_console("[WARN] Job already running. Press [x] to cancel first.")
             return
         entry = current_entry()
@@ -1415,14 +1709,23 @@ def run_tui(tabs: list[TabSpec]) -> int:
             append_console(guard_msg)
             event.app.invalidate()
             return
+
+        dispatched_preset_id = str(st.get("preset", "general"))
+        dispatched_chat_mode = str(st.get("chat_mode", "chat"))
+        dispatched_session_file = str(st.get("session_file", "") or "")
+        dispatched_prompt = str(st.get("prompt", "") or "")
+        dispatched_context_files = str(st.get("context_files", "") or "")
+        dispatched_verify_cmd = str(st.get("verify_cmd", "") or "").strip()
+        dispatched_repo_root: Path | None = None
+
         if entry.tab_id == "llm":
-            nonlocal bloat_confirmed_sig
-            est = estimate_preflight_tokens(st, llm_presets)
-            if est.session_bloat_warn:
+            live_reply = _is_live_chat_reply(st)
+            est = estimate_preflight_tokens(st, llm_presets, is_live_chat_reply=live_reply)
+            if est.session_bloat_warn and not live_reply:
                 sig = (
-                    str(st.get("preset", "general")),
-                    str(st.get("chat_mode", "chat")),
-                    str(st.get("session_file", "")),
+                    dispatched_preset_id,
+                    dispatched_chat_mode,
+                    dispatched_session_file,
                     est.session_tokens,
                 )
                 if bloat_confirmed_sig != sig:
@@ -1439,14 +1742,31 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     event.app.invalidate()
                     return
             bloat_confirmed_sig = None
-            for note in auto_mitigate_llm_state(st, llm_presets):
+            for note in auto_mitigate_llm_state(st, llm_presets, is_live_chat_reply=live_reply):
                 append_console(note)
-        argv, extra_env = build_command(entry, st, materialize_files=True)
+            preset_obj = llm_presets.get(dispatched_preset_id)
+            if preset_obj is not None and preset_obj.expects_diff:
+                _, _, _, dispatched_repo_root = compose_llm_payload(st, llm_presets)
+                if not dispatched_verify_cmd and dispatched_context_files:
+                    dispatched_verify_cmd = infer_verify_command(dispatched_context_files)
+
+        argv, extra_env = build_command(
+            entry,
+            st,
+            materialize_files=True,
+            presets=llm_presets if entry.tab_id == "llm" else None,
+        )
         run_started_at = time.monotonic()
+        last_cost_usd = None
         last_rc = None
+        last_cancelled = False
         last_saved_file = ""
         last_saved_dir = ""
+        last_saved_tab_id = entry.tab_id
         last_patch_result = None
+        last_patch_verify_cmd = ""
+        last_yank_note = ""
+        last_yank_at = None
         op_stage = "DISPATCHING"
         # Auto-expand HUD console and focus it for immediate scroll/read visibility
         console_expanded = True
@@ -1455,11 +1775,11 @@ def run_tui(tabs: list[TabSpec]) -> int:
         append_console(f"--- RUN [{entry.name}] ---")
         append_console("$ " + " ".join(shlex.quote(a) for a in argv))
 
-        app = event.app
+        app_obj = event.app
 
         async def _tick() -> None:
-            while runner.is_running:
-                app.invalidate()
+            while run_started_at is not None:
+                app_obj.invalidate()
                 await asyncio.sleep(0.5)
 
         overflow_hit: tuple[int, int] | None = None
@@ -1472,10 +1792,11 @@ def run_tui(tabs: list[TabSpec]) -> int:
             op_stage = detect_stage(line, op_stage)
             last_saved_file, last_saved_dir = extract_saved_artifact(line, last_saved_file, last_saved_dir)
             append_console(line, follow=True)
-            app.invalidate()
+            app_obj.invalidate()
 
         async def _exec() -> None:
-            nonlocal run_started_at, last_cost_usd, last_rc, op_stage, timer_task
+            nonlocal run_started_at, last_cost_usd, last_rc, last_cancelled, op_stage
+            nonlocal timer_task, active_task, last_patch_result, last_patch_verify_cmd, active_chat_session
             try:
                 res = await runner.run(
                     argv,
@@ -1483,22 +1804,23 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     on_line=_handle_line,
                 )
                 last_rc = res.returncode
-                if res.last_cost_usd is not None:
-                    last_cost_usd = res.last_cost_usd
+                last_cancelled = res.cancelled
+                effective_cost = res.last_cost_usd if entry.kind != "local" else None
+                if effective_cost is not None:
+                    last_cost_usd = effective_cost
                 tag = "CANCELLED" if res.cancelled else ("OK" if res.returncode == 0 else f"ERR rc={res.returncode}")
-                cost_note = f" | est ${res.last_cost_usd:.4f}" if res.last_cost_usd is not None else ""
+                cost_note = f" | est ${effective_cost:.4f}" if effective_cost is not None else ""
                 saved_path = format_saved_path(last_saved_file, last_saved_dir)
                 if saved_path:
                     append_console(f"[SAVED] Output written to: {saved_path}")
                 if res.returncode == 0 and entry.tab_id == "llm" and saved_path:
-                    preset_id = str(st.get("preset", "general"))
-                    preset_obj = llm_presets.get(preset_id)
+                    preset_obj = llm_presets.get(dispatched_preset_id)
                     if preset_obj is not None and preset_obj.expects_diff:
-                        _, _, _, repo_root = compose_llm_payload(st, llm_presets)
                         pcheck = await asyncio.to_thread(
-                            verify_and_save_patch, Path(saved_path), repo_root=repo_root
+                            verify_and_save_patch, Path(saved_path), repo_root=dispatched_repo_root
                         )
                         last_patch_result = pcheck
+                        last_patch_verify_cmd = dispatched_verify_cmd
                         if pcheck.ok:
                             append_console(f"[PATCH OK] {pcheck.detail} -> {pcheck.patch_path}")
                             append_console(f"[PATCH OK] Press [a] to apply, or run: {pcheck.apply_cmd}")
@@ -1516,53 +1838,83 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     if new_ctx > old_ctx:
                         st["ctx_size"] = new_ctx
                         gpu_note = ""
-                        if new_ctx > L4_SAFE_CTX_MAX and str(st.get("gpu", "L4")).split(",")[0].strip() == "L4":
+                        cur_gpu = str(st.get("gpu", "L4")).split(",")[0].strip()
+                        if new_ctx > L4_SAFE_CTX_MAX and cur_gpu in ("L4", "A10G"):
                             st["gpu"] = "L40S"
                             gpu_note = " & GPU -> L40S"
                         append_console(
                             f"[AUTO-FIX] Context overflow ({real_tok} > {old_ctx}) — bumped Context Size -> {new_ctx}{gpu_note}. Press [r] to retry."
                         )
-                if res.returncode == 0 and entry.tab_id == "llm" and str(st.get("chat_mode", "chat")) == "chat":
-                    nonlocal active_chat_session
-                    active_chat_session = str(st.get("session_file", "") or "")
-                    had_ctx_files = bool(str(st.get("context_files", "") or "").strip())
-                    st["prompt"] = ""
-                    st["context_files"] = ""
+                if res.returncode == 0 and entry.tab_id == "llm" and dispatched_chat_mode == "chat":
+                    active_chat_session = _norm_path_str(dispatched_session_file)
+                    had_ctx_files = bool(dispatched_context_files.strip())
+                    if str(st.get("prompt", "") or "") == dispatched_prompt:
+                        st["prompt"] = ""
+                    if str(st.get("context_files", "") or "") == dispatched_context_files:
+                        st["context_files"] = ""
                     sess_label = Path(active_chat_session).name if active_chat_session else "session"
                     ctx_note = " (context file ingested; cleared to avoid duplicate prefill)" if had_ctx_files else ""
                     append_console(f"[CHAT] Turn saved to {sess_label}{ctx_note}. Press [e] to reply, then [r] to send.")
                 append_console(f"--- DONE [{tag}] {res.elapsed_s:.1f}s{cost_note} ---")
                 op_stage = tag
-            except Exception as exc:
+            except asyncio.CancelledError:
+                last_cancelled = True
+                op_stage = "CANCELLED"
+                raise
+            except Exception as exc:  # noqa: BLE001
                 last_rc = 1
                 op_stage = "ERROR"
                 append_console(f"[ERROR] {exc}")
             finally:
                 run_started_at = None
+                active_task = None
+                _invalidate_render_caches()
                 if timer_task is not None:
                     timer_task.cancel()
                     timer_task = None
-                app.invalidate()
+                app_obj.invalidate()
 
         active_task = asyncio.create_task(_exec())
         timer_task = asyncio.create_task(_tick())
 
     @kb.add("x", filter=not_editing)
     def _cancel_active(event: Any) -> None:
-        if not runner.is_running:
-            append_console("[INFO] No running job to cancel.")
+        if runner.is_running:
+            append_console("[CANCEL] Sending SIGTERM to active job...")
+            asyncio.create_task(runner.cancel())
             return
-        append_console("[CANCEL] Sending SIGTERM to active job...")
-        asyncio.create_task(runner.cancel())
+        if apply_in_flight and apply_task is not None and not apply_task.done():
+            append_console("[CANCEL] Cancelling active patch verification...")
+            apply_task.cancel()
+            return
+        append_console("[INFO] No running job to cancel.")
 
     @kb.add("q", filter=not_editing)
     @kb.add("c-c")
     def _quit(event: Any) -> None:
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
+
         async def _shutdown() -> None:
-            if warm_poll_task is not None:
+            tasks_to_await: list[asyncio.Task[Any]] = []
+            if warm_poll_task is not None and not warm_poll_task.done():
                 warm_poll_task.cancel()
+                tasks_to_await.append(warm_poll_task)
+            if timer_task is not None and not timer_task.done():
+                timer_task.cancel()
+                tasks_to_await.append(timer_task)
+            if apply_task is not None and not apply_task.done():
+                apply_task.cancel()
+                tasks_to_await.append(apply_task)
             if runner.is_running:
                 await runner.cancel()
+            if active_task is not None and not active_task.done():
+                active_task.cancel()
+                tasks_to_await.append(active_task)
+            if tasks_to_await:
+                await asyncio.gather(*tasks_to_await, return_exceptions=True)
             event.app.exit(result=0)
 
         asyncio.create_task(_shutdown())
@@ -1576,6 +1928,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         full_screen=True,
         mouse_support=True,
     )
+
     async def _poll_warm_containers() -> None:
         nonlocal warm_containers_count
         modal_bin = shutil.which("modal")
@@ -1591,27 +1944,25 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
+                    env=build_clean_env(),
+                    start_new_session=True,
                 )
                 out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=6.0)
                 if proc.returncode == 0:
-                    cnt, _ = parse_warm_containers(out_bytes.decode("utf-8", errors="replace"))
+                    cleaned = "\n".join(
+                        strip_ansi(ln) for ln in out_bytes.decode("utf-8", errors="replace").splitlines()
+                    )
+                    cnt, _ = parse_warm_containers(cleaned)
                     if cnt != warm_containers_count:
                         warm_containers_count = cnt
                         app.invalidate()
             except asyncio.CancelledError:
                 if proc is not None and proc.returncode is None:
-                    proc.terminate()
+                    await _terminate_proc_group(proc)
                 raise
-            except (asyncio.TimeoutError, OSError):
+            except (TimeoutError, OSError, ValueError):
                 if proc is not None and proc.returncode is None:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.wait()
-            except Exception:
-                pass
+                    await _terminate_proc_group(proc)
             await asyncio.sleep(30.0)
 
     def _on_pre_run() -> None:
@@ -1623,4 +1974,8 @@ def run_tui(tabs: list[TabSpec]) -> int:
             pass
 
     app_ref[0] = app
-    return int(app.run(pre_run=_on_pre_run) or 0)
+    try:
+        return int(app.run(pre_run=_on_pre_run) or 0)
+    finally:
+        if warm_poll_task is not None and not warm_poll_task.done():
+            warm_poll_task.cancel()

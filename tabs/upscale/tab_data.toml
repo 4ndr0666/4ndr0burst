@@ -5,7 +5,7 @@ description = "Kandinsky-ImageSR-2.0 diffusion upscaler with L4-first fallback, 
 kind = "modal"
 script = "modal_kandinsky_imagesr.py"
 default_gpu = "L4"
-gpu_choices = ["L4", "L40S", "A10G", "A100-40GB"]
+gpu_choices = ["L4", "A10G", "L40S", "A100-40GB"]
 scaledown_s = 20
 offload_note = "TF32 + Xet Cache"
 flags = ["L4-FIRST", "NON-DESTRUCTIVE"]
@@ -17,7 +17,7 @@ label = "GPU Tier"
 kind = "choice"
 env_var = "MODAL_GPU"
 default = "L4"
-choices = ["L4", "L40S", "A10G", "A100-40GB"]
+choices = ["L4", "A10G", "L40S", "A100-40GB"]
 help = "L4 ($0.80/hr) is cheapest-first default for 2x/4x SR."
 
 [[entries.params]]

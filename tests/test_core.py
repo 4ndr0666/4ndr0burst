@@ -2,20 +2,83 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import os
+import queue
+import re
+import stat
+import subprocess
+import sys
 import tempfile
+import textwrap
+import time
+import types
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
-from core.catalog import build_command, initial_state_for_entry, load_catalog
+from core.catalog import (
+    GPU_HOURLY_USD,
+    ParamSpec,
+    RunnerEntry,
+    build_command,
+    check_preconditions,
+    initial_state_for_entry,
+    load_catalog,
+)
 from core.io_helpers import (
     atomic_write_text,
     build_path_candidates_cmd,
+    copy_to_clipboard,
+    latest_or_new_session,
     next_numbered_path,
+    resolve_editor_cmd,
     resolve_picker_root,
+    write_transport_file,
 )
-from core.runner import AsyncProcessRunner, extract_cost_usd, strip_ansi
-from core.theme_3lg import BRAND_GLYPH, SPEC_VERSION, TOKENS, build_prompt_toolkit_style_dict
+from core.llm_workbench import (
+    PatchCheckResult,
+    PromptPreset,
+    _resolve_diff_target,
+    apply_verified_patch,
+    auto_mitigate_llm_state,
+    build_continuation_prompt,
+    compose_llm_payload,
+    estimate_preflight_tokens,
+    extract_unified_diff,
+    find_latest_session,
+    format_compact_cmd_preview,
+    infer_verify_command,
+    load_presets,
+    pack_context_files,
+    parse_context_overflow,
+    parse_context_paths,
+    parse_warm_containers,
+    reanchor_unified_diff,
+    render_session_transcript,
+    validate_llm_dispatch_inputs,
+    verify_and_save_patch,
+)
+from core.runner import (
+    AsyncProcessRunner,
+    build_clean_env,
+    extract_cost_usd,
+    strip_ansi,
+)
+from core.theme_3lg import (
+    BRAND_GLYPH,
+    SPEC_VERSION,
+    TOKENS,
+    build_fzf_color_arg,
+    build_prompt_toolkit_style_dict,
+)
 from tui.app import (
     active_nav_category,
     build_workbench_footer_tokens,
@@ -155,8 +218,6 @@ class TestIOHelpers(unittest.TestCase):
 
 class TestRunner(unittest.TestCase):
     def test_clean_env_sets_wide_columns(self) -> None:
-        from core.runner import build_clean_env
-
         env = build_clean_env()
         self.assertGreaterEqual(int(env["COLUMNS"]), 100)
 
@@ -223,11 +284,8 @@ class TestConsoleHUD(unittest.TestCase):
         self.assertEqual(stage, "FINISHING")
 
 
-
 class TestLLMWorkbench(unittest.TestCase):
     def test_presets_load_and_compose_audit_diff(self) -> None:
-        from core.llm_workbench import compose_llm_payload, estimate_preflight_tokens, load_presets
-
         presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
         self.assertIn("audit-diff", presets)
         self.assertTrue(presets["audit-diff"].expects_diff)
@@ -260,9 +318,6 @@ class TestLLMWorkbench(unittest.TestCase):
             self.assertEqual(est_over.status, "OVER")
 
     def test_extract_and_verify_patch_with_git_apply_recount(self) -> None:
-        import subprocess
-        from core.llm_workbench import apply_verified_patch, extract_unified_diff, verify_and_save_patch
-
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             repo.mkdir()
@@ -290,6 +345,7 @@ class TestLLMWorkbench(unittest.TestCase):
             res = verify_and_save_patch(md, repo_root=repo)
             self.assertTrue(res.ok, res.detail)
             self.assertIsNotNone(res.patch_path)
+            assert res.patch_path is not None
             self.assertTrue(res.patch_path.is_file())
 
             applied, msg = apply_verified_patch(res)
@@ -297,8 +353,6 @@ class TestLLMWorkbench(unittest.TestCase):
             self.assertIn("b = 42", target.read_text(encoding="utf-8"))
 
     def test_continuation_prompt_and_warm_container_parser(self) -> None:
-        from core.llm_workbench import build_continuation_prompt, parse_warm_containers
-
         with tempfile.TemporaryDirectory() as td:
             md = Path(td) / "run_001.md"
             md.write_text(
@@ -317,16 +371,7 @@ class TestLLMWorkbench(unittest.TestCase):
         self.assertEqual(apps, ["kandinsky-imagesr-2-0"])
         self.assertEqual(parse_warm_containers("No active containers"), (0, []))
 
-
     def test_auto_mitigate_and_compact_cmd_preview(self) -> None:
-        import json
-        from core.llm_workbench import (
-            auto_mitigate_llm_state,
-            estimate_preflight_tokens,
-            format_compact_cmd_preview,
-            load_presets,
-        )
-
         presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
         for pid, p in presets.items():
             self.assertTrue(p.summary, f"preset {pid} missing summary")
@@ -375,17 +420,6 @@ class TestLLMWorkbench(unittest.TestCase):
         self.assertIn("session_001.json", preview)
 
     def test_validate_llm_dispatch_inputs_and_timeout_guards(self) -> None:
-        import subprocess
-        import textwrap
-        from unittest import mock
-        from core.llm_workbench import (
-            PatchCheckResult,
-            apply_verified_patch,
-            load_presets,
-            validate_llm_dispatch_inputs,
-            verify_and_save_patch,
-        )
-
         presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
 
         # 1. Task presets block empty prompt + empty context_files
@@ -444,19 +478,15 @@ class TestLLMWorkbench(unittest.TestCase):
             self.assertFalse(any(ln.strip().startswith("-u") for ln in lines), f"orphan -u in {pid}: {lines}")
 
 
-
-
 class TestCrossLayerContracts(unittest.TestCase):
     def test_all_toml_flags_match_modal_worker_main_signatures(self) -> None:
-        import ast
-        from core.catalog import GPU_HOURLY_USD
-
         tabs = load_catalog(ROOT / "tabs")
         for t in tabs:
             for e in t.entries:
                 if e.kind != "modal":
                     continue
                 self.assertIsNotNone(e.script)
+                assert e.script is not None
                 for g in (e.default_gpu, *e.gpu_choices):
                     self.assertIn(g, GPU_HOURLY_USD)
                 tree = ast.parse(e.script.read_text(encoding="utf-8"))
@@ -471,12 +501,22 @@ class TestCrossLayerContracts(unittest.TestCase):
                         self.assertIn(str(p.default), p.choices)
 
     def test_all_tui_style_classes_defined_in_theme(self) -> None:
-        import re
-
         style_keys = set(build_prompt_toolkit_style_dict().keys())
         app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
         used = set(re.findall(r"class:([a-zA-Z0-9._-]+)", app_src))
         self.assertEqual(used - style_keys, set())
+        ptk_builtins = {
+            "",
+            "completion-menu",
+            "completion-menu.completion",
+            "completion-menu.completion.current",
+            "completion-menu.meta.completion",
+            "completion-menu.meta.completion.current",
+            "scrollbar.background",
+            "scrollbar.button",
+            "selected",
+        }
+        self.assertEqual((style_keys - ptk_builtins) - used, set())
 
     def test_non_llm_dispatch_guards_and_numeric_bounds(self) -> None:
         tabs = load_catalog(ROOT / "tabs")
@@ -504,18 +544,7 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertTrue(validate_numeric_param("seed", -1)[0])
         self.assertFalse(validate_numeric_param("seed", -2)[0])
 
-
     def test_auto_verify_cmd_non_git_unicode_patch_and_bloat_delta(self) -> None:
-        import json
-        from core.llm_workbench import (
-            apply_verified_patch,
-            compose_llm_payload,
-            estimate_preflight_tokens,
-            infer_verify_command,
-            load_presets,
-            verify_and_save_patch,
-        )
-
         # 1. Non-git directory with spaces + Unicode Ψ filename (real-world ~/qwen4/inputs case)
         with tempfile.TemporaryDirectory() as td:
             plain_dir = Path(td) / "inputs"
@@ -585,14 +614,7 @@ class TestCrossLayerContracts(unittest.TestCase):
             self.assertIn("256K vs 128K", est.mitigation_summary)
             self.assertIn("new chat", est.mitigation_summary)
 
-
     def test_reanchor_drifted_llm_diff_and_fail_closed_guards(self) -> None:
-        from core.llm_workbench import (
-            apply_verified_patch,
-            reanchor_unified_diff,
-            verify_and_save_patch,
-        )
-
         with tempfile.TemporaryDirectory() as td:
             plain_dir = Path(td) / "inputs"
             plain_dir.mkdir()
@@ -673,10 +695,7 @@ class TestCrossLayerContracts(unittest.TestCase):
             self.assertIsNone(re_out)
             self.assertIn("not found or ambiguous", note)
 
-
     def test_chat_turn2_reply_composition_and_console_tags(self) -> None:
-        from core.llm_workbench import compose_llm_payload, load_presets
-
         presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
         st_turn2 = {
             "preset": "refactor-diff",
@@ -691,16 +710,7 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertEqual(classify_console_line("[CHAT] Turn saved to session_001.json."), "class:console.ok")
         self.assertEqual(classify_console_line("[REPLY] Draft ready (42 chars) — press [r] to send."), "class:console.ok")
 
-
     def test_code_density_token_estimate_and_overflow_parser(self) -> None:
-        import json
-        from core.llm_workbench import (
-            auto_mitigate_llm_state,
-            estimate_preflight_tokens,
-            load_presets,
-            parse_context_overflow,
-        )
-
         presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
         with tempfile.TemporaryDirectory() as td:
             # 180KB code session (~60K real tokens at 3.0 chars/tok, vs 45K at old //4)
@@ -737,15 +747,7 @@ class TestCrossLayerContracts(unittest.TestCase):
         self.assertEqual(parse_context_overflow(err_line), (65602, 65536))
         self.assertIsNone(parse_context_overflow("normal console line"))
 
-
     def test_session_resume_transcript_and_continuation_after_restart(self) -> None:
-        import json, os, time
-        from core.llm_workbench import (
-            build_continuation_prompt,
-            find_latest_session,
-            render_session_transcript,
-        )
-
         with tempfile.TemporaryDirectory() as td:
             sdir = Path(td)
             s1 = sdir / "session_001.json"
@@ -777,6 +779,1020 @@ class TestCrossLayerContracts(unittest.TestCase):
 
             cont = build_continuation_prompt(None, console_text="", session_path=s2)
             self.assertIn("const safe = true;", cont)
+
+
+def _load_cli_module() -> types.ModuleType:
+    """Import 4ndr0burst.py cleanly by file path (filename begins with a digit)."""
+    spec = importlib.util.spec_from_file_location("andr0burst_cli", ROOT / "4ndr0burst.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_mock_modal_module() -> types.ModuleType:
+    """Construct a minimal pure-stdlib mock for modal so tabs/*/modal_*.py can be tested offline."""
+    mod = types.ModuleType("modal")
+
+    class _ImageStub:
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *_args, **_kwargs: self
+
+    class _AppStub:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.last_cls_kwargs: dict[str, Any] = {}
+
+        def cls(self, **kwargs: Any) -> Any:
+            if not kwargs.get("gpu"):
+                raise ValueError(f"Invalid empty gpu spec: {kwargs!r}")
+            self.last_cls_kwargs = kwargs
+            return lambda cls_obj: cls_obj
+
+        def local_entrypoint(self) -> Any:
+            return lambda fn: fn
+
+    class _VolumeStub:
+        @staticmethod
+        def from_name(*_args: Any, **_kwargs: Any) -> _VolumeStub:
+            return _VolumeStub()
+
+        def reload(self) -> None:
+            return None
+
+        def commit(self) -> None:
+            return None
+
+    class _SecretStub:
+        @staticmethod
+        def from_dict(data: dict[str, str]) -> dict[str, str]:
+            return dict(data)
+
+    class _QueueStub:
+        def __init__(self) -> None:
+            self.items: list[Any] = []
+
+        def put(self, item: Any) -> None:
+            self.items.append(item)
+
+        def get(self, timeout: float = 0.0) -> Any:
+            _ = timeout
+            if not self.items:
+                raise queue.Empty
+            return self.items.pop(0)
+
+        @staticmethod
+        @contextlib.contextmanager
+        def ephemeral() -> Any:
+            yield _QueueStub()
+
+    mod_any = cast_any(mod)
+    mod_any.App = _AppStub
+    mod_any.Volume = _VolumeStub
+    mod_any.Secret = _SecretStub
+    mod_any.Queue = _QueueStub
+    mod_any.Image = types.SimpleNamespace(
+        from_registry=lambda *_a, **_kw: _ImageStub(),
+        debian_slim=lambda *_a, **_kw: _ImageStub(),
+    )
+    mod_any.parameter = lambda default=None: default
+    mod_any.enter = lambda: (lambda fn: fn)
+    mod_any.exit = lambda: (lambda fn: fn)
+    mod_any.method = lambda: (lambda fn: fn)
+    return mod
+
+
+def cast_any(obj: Any) -> Any:
+    return obj
+
+
+def _load_modal_script(module_name: str, rel_path: str, modal_stub: types.ModuleType) -> types.ModuleType:
+    with mock.patch.dict(sys.modules, {"modal": modal_stub}):
+        spec = importlib.util.spec_from_file_location(module_name, ROOT / rel_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+class TestCLIEntrypoint(unittest.TestCase):
+    def test_parse_args_and_cli_list_check_preview_readonly(self) -> None:
+        cli = _load_cli_module()
+        parsed = cli.parse_args(["--tabs-dir", "/tmp/tabs", "--list", "--check", "--preview", "llm/qwen4-abliterated"])
+        self.assertEqual(parsed.tabs_dir, Path("/tmp/tabs"))
+        self.assertTrue(parsed.list)
+        self.assertTrue(parsed.check)
+        self.assertEqual(parsed.preview, "llm/qwen4-abliterated")
+
+        with tempfile.TemporaryDirectory() as fake_home, mock.patch.dict(os.environ, {"HOME": fake_home}):
+            buf_list = io.StringIO()
+            with contextlib.redirect_stdout(buf_list):
+                rc_list = cli.main(["--list"])
+            self.assertEqual(rc_list, 0)
+            self.assertIn("llm/qwen4-abliterated", buf_list.getvalue())
+            self.assertIn("ops/modal-containers", buf_list.getvalue())
+
+            buf_chk = io.StringIO()
+            with contextlib.redirect_stdout(buf_chk):
+                rc_chk = cli.main(["--check"])
+            self.assertEqual(rc_chk, 0)
+            self.assertIn("Catalog OK:", buf_chk.getvalue())
+
+            buf_prev = io.StringIO()
+            with contextlib.redirect_stdout(buf_prev):
+                rc_prev = cli.main(["--preview", "llm/qwen4-abliterated"])
+            self.assertEqual(rc_prev, 0)
+            self.assertIn("modal_qwen4.py", buf_prev.getvalue())
+            # Preview must remain strictly read-only (must NOT create ~/qwen4/sessions)
+            self.assertFalse((Path(fake_home) / "qwen4").exists())
+
+            err_unknown = io.StringIO()
+            with contextlib.redirect_stderr(err_unknown):
+                rc_unknown = cli.main(["--preview", "llm/nonexistent"])
+            self.assertEqual(rc_unknown, 2)
+            self.assertIn("Unknown runner", err_unknown.getvalue())
+
+    def test_cli_corrupt_and_missing_catalog_exit_1(self) -> None:
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as td:
+            bad_dir = Path(td) / "corrupt"
+            bad_dir.mkdir()
+            (bad_dir / "tabs.toml").write_text("[[tabs\nbroken =", encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = cli.main(["--tabs-dir", str(bad_dir), "--list"])
+            self.assertEqual(rc, 1)
+            self.assertIn("Catalog error:", err_buf.getvalue())
+
+            missing_err = io.StringIO()
+            with contextlib.redirect_stderr(missing_err):
+                rc_miss = cli.main(["--tabs-dir", str(Path(td) / "missing"), "--list"])
+            self.assertEqual(rc_miss, 1)
+            self.assertIn("Catalog error:", missing_err.getvalue())
+
+
+class TestCatalogWave2(unittest.TestCase):
+    def _write_minimal_catalog(self, root: Path, tab_toml: str, presets_toml: str | None = None) -> Path:
+        tabs_dir = root / "tabs"
+        tab_dir = tabs_dir / "demo"
+        tab_dir.mkdir(parents=True, exist_ok=True)
+        (tabs_dir / "tabs.toml").write_text(
+            '[[tabs]]\nid = "demo"\nname = "Demo"\ndescription = "Test"\n',
+            encoding="utf-8",
+        )
+        (tab_dir / "worker.py").write_text("def main():\n    pass\n", encoding="utf-8")
+        (tab_dir / "tab_data.toml").write_text(tab_toml, encoding="utf-8")
+        if presets_toml is not None:
+            (tab_dir / "presets.toml").write_text(presets_toml, encoding="utf-8")
+        return tabs_dir
+
+    def test_load_catalog_dynamic_presets_sync_and_schema_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Dynamic presets.toml sync overrides hardcoded preset choices in tab_data.toml
+            tabs_dir = self._write_minimal_catalog(
+                root,
+                tab_toml=(
+                    '[[entries]]\nid = "m1"\nname = "M1"\nkind = "modal"\nscript = "worker.py"\n'
+                    '[[entries.params]]\nname = "preset"\nkind = "choice"\ndefault = "custom-a"\n'
+                    'choices = ["stale"]\n'
+                ),
+                presets_toml=(
+                    '[[presets]]\nid = "custom-a"\nlabel = "A"\n'
+                    '[[presets]]\nid = "custom-b"\nlabel = "B"\n'
+                ),
+            )
+            loaded = load_catalog(tabs_dir)
+            self.assertEqual(loaded[0].entries[0].params[0].choices, ("custom-a", "custom-b"))
+
+            # Invalid param kind
+            bad_kind = self._write_minimal_catalog(
+                root / "c1",
+                tab_toml=(
+                    '[[entries]]\nid = "m1"\nname = "M1"\nkind = "modal"\nscript = "worker.py"\n'
+                    '[[entries.params]]\nname = "x"\nkind = "bogus"\n'
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported param kind"):
+                load_catalog(bad_kind)
+
+            # Duplicate param name
+            dup_param = self._write_minimal_catalog(
+                root / "c2",
+                tab_toml=(
+                    '[[entries]]\nid = "m1"\nname = "M1"\nkind = "modal"\nscript = "worker.py"\n'
+                    '[[entries.params]]\nname = "x"\nkind = "str"\n'
+                    '[[entries.params]]\nname = "x"\nkind = "int"\n'
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate param name"):
+                load_catalog(dup_param)
+
+            # Bad choice default
+            bad_default = self._write_minimal_catalog(
+                root / "c3",
+                tab_toml=(
+                    '[[entries]]\nid = "m1"\nname = "M1"\nkind = "modal"\nscript = "worker.py"\n'
+                    '[[entries.params]]\nname = "mode"\nkind = "choice"\ndefault = "z"\nchoices = ["a", "b"]\n'
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "not in choices"):
+                load_catalog(bad_default)
+
+            # Missing local script
+            miss_local = self._write_minimal_catalog(
+                root / "c4",
+                tab_toml='[[entries]]\nid = "l1"\nname = "L1"\nkind = "local"\nscript = "missing.py"\n',
+            )
+            with self.assertRaises(FileNotFoundError):
+                load_catalog(miss_local)
+
+    def test_check_preconditions_editor_modal_auth_and_unknown(self) -> None:
+        entry = RunnerEntry(
+            tab_id="llm",
+            entry_id="test",
+            name="Test",
+            description="",
+            kind="modal",
+            script=None,
+            command=(),
+            default_gpu="L4",
+            gpu_choices=(),
+            scaledown_s=20,
+            offload_note="",
+            flags=(),
+            preconditions=("editor", "modal_auth", "unknown_cond"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "modal.toml"
+            cfg.write_text("", encoding="utf-8")  # 0-byte must fail
+            env_zero = {"MODAL_CONFIG_PATH": str(cfg), "VISUAL": "", "EDITOR": '"unterminated'}
+            with (
+                mock.patch.dict(os.environ, env_zero, clear=True),
+                mock.patch("core.catalog.shutil.which", return_value=None),
+            ):
+                res = {r.label: r for r in check_preconditions(entry)}
+                self.assertFalse(res["MODAL_AUTH"].ok)
+                self.assertFalse(res["EDITOR"].ok)
+                self.assertFalse(res["unknown_cond"].ok)
+                self.assertIn("Unknown precondition", res["unknown_cond"].detail)
+
+            cfg.write_text("[default]\ntoken_id = 'ak'\n", encoding="utf-8")
+            env_ok = {"MODAL_CONFIG_PATH": str(cfg), "EDITOR": "nvim -u NONE"}
+            with (
+                mock.patch.dict(os.environ, env_ok, clear=True),
+                mock.patch("core.catalog.shutil.which", return_value="/usr/bin/nvim"),
+            ):
+                res_ok = {r.label: r for r in check_preconditions(entry)}
+                self.assertTrue(res_ok["MODAL_AUTH"].ok)
+                self.assertTrue(res_ok["EDITOR"].ok)
+                self.assertFalse(res_ok["unknown_cond"].ok)
+
+    def test_build_command_materialize_local_path_expansion_and_non_llm_flags(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+
+        # 1. materialize_files=True with explicit presets arg
+        qwen = by_id["llm"].entries[0]
+        custom_presets = {
+            "custom": PromptPreset("custom", "Custom", "desc", False, "SYS_RULE", "PREFIX_TXT")
+        }
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("core.io_helpers.DEFAULT_STATE_DIR", Path(td)),
+        ):
+            st = initial_state_for_entry(qwen)
+            st["preset"] = "custom"
+            st["prompt"] = "Do audit"
+            st["system"] = ""
+            st["output_dir"] = "~/qwen4/outputs"
+            cmd, env = build_command(qwen, st, materialize_files=True, presets=custom_presets)
+            self.assertEqual(env["MODAL_GPU"], "L4")
+            p_idx = cmd.index("--prompt-file")
+            s_idx = cmd.index("--system-file")
+            o_idx = cmd.index("--output-dir")
+            self.assertTrue(Path(cmd[p_idx + 1]).is_file())
+            self.assertIn("Do audit", Path(cmd[p_idx + 1]).read_text(encoding="utf-8"))
+            self.assertEqual(Path(cmd[s_idx + 1]).read_text(encoding="utf-8"), "SYS_RULE")
+            self.assertEqual(cmd[o_idx + 1], str(Path("~/qwen4/outputs").expanduser()))
+
+        # 2. kind="local" with params + env_var + path expansion
+        local_entry = RunnerEntry(
+            tab_id="ops",
+            entry_id="custom-local",
+            name="Local",
+            description="",
+            kind="local",
+            script=None,
+            command=("echo",),
+            default_gpu="LOCAL",
+            gpu_choices=(),
+            scaledown_s=0,
+            offload_note="",
+            flags=(),
+            preconditions=(),
+            params=(
+                ParamSpec("token", "Token", "str", env_var="MY_TOKEN", default="abc"),
+                ParamSpec("flag_b", "Flag", "bool", flag="--verbose", default=True),
+                ParamSpec("dir", "Dir", "path", flag="--dir", default="~/work"),
+            ),
+        )
+        lcmd, lenv = build_command(local_entry, {"token": "xyz", "flag_b": True, "dir": "~/work"})
+        self.assertEqual(lenv, {"MY_TOKEN": "xyz"})
+        self.assertEqual(lcmd, ["echo", "--verbose", "--dir", str(Path("~/work").expanduser())])
+
+        # 3. image-edit and upscale flags
+        fr = by_id["image-edit"].entries[0]
+        fr_st = initial_state_for_entry(fr)
+        fr_st.update({"input_path": "~/pics/a.png", "combine": True, "recursive": True, "steps": 8, "style": "anything2real", "seed": 42})
+        fr_cmd, fr_env = build_command(fr, fr_st)
+        self.assertEqual(fr_env["MODAL_GPU"], "L40S")
+        self.assertIn("--combine", fr_cmd)
+        self.assertIn("--recursive", fr_cmd)
+        self.assertIn("--steps", fr_cmd)
+        self.assertEqual(fr_cmd[fr_cmd.index("--input-path") + 1], str(Path("~/pics/a.png").expanduser()))
+
+        kd = by_id["upscale"].entries[0]
+        kd_st = initial_state_for_entry(kd)
+        kd_st.update({"input_path": "~/pics/b.png", "scale": "4", "creativity": 6, "recursive": True})
+        kd_cmd, kd_env = build_command(kd, kd_st)
+        self.assertEqual(kd_env["MODAL_GPU"], "L4")
+        self.assertIn("--recursive", kd_cmd)
+        self.assertEqual(kd_cmd[kd_cmd.index("--scale") + 1], "4")
+        self.assertEqual(kd_cmd[kd_cmd.index("--creativity") + 1], "6")
+
+
+class TestIOHelpersWave2(unittest.TestCase):
+    def test_latest_or_new_session_readonly_and_numeric_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nonexistent = Path(td) / "does_not_exist"
+            cand = latest_or_new_session(nonexistent)
+            self.assertEqual(cand, nonexistent / "session_001.json")
+            self.assertFalse(nonexistent.exists())
+
+            sdir = Path(td) / "sessions"
+            sdir.mkdir()
+            (sdir / "session_999.json").write_text("[]", encoding="utf-8")
+            (sdir / "session_1000.json").write_text("[]", encoding="utf-8")
+            (sdir / "session_002.json").write_text("[]", encoding="utf-8")
+            self.assertEqual(latest_or_new_session(sdir).name, "session_1000.json")
+
+    def test_next_numbered_path_skips_broken_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            broken = d / "session_001.json"
+            os.symlink("/nonexistent/target/file.json", broken)
+            self.assertTrue(os.path.lexists(broken))
+            self.assertFalse(broken.exists())
+            nxt = next_numbered_path(d, "session", ".json")
+            self.assertEqual(nxt.name, "session_002.json")
+
+    def test_write_transport_file_pid_sanitized_and_0700(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("core.io_helpers.DEFAULT_STATE_DIR", Path(td)),
+        ):
+            out = write_transport_file("hello payload", tag="../../bad tag!@#")
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.parent, Path(td) / "transport")
+            self.assertIn(f"_{os.getpid()}.txt", out.name)
+            self.assertNotIn("..", out.name)
+            self.assertNotIn("/", out.name)
+            self.assertEqual(out.read_text(encoding="utf-8"), "hello payload")
+            mode = stat.S_IMODE(out.parent.stat().st_mode)
+            self.assertEqual(mode, 0o700)
+
+    def test_resolve_editor_cmd_fallbacks_and_malformed_quotes(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"VISUAL": "", "EDITOR": '"unterminated'}, clear=True),
+            mock.patch("core.io_helpers.shutil.which", side_effect=lambda b: "/usr/bin/vim" if b == "vim" else None),
+        ):
+            self.assertEqual(resolve_editor_cmd(), ["vim"])
+
+        with (
+            mock.patch.dict(os.environ, {"VISUAL": "", "EDITOR": ""}, clear=True),
+            mock.patch("core.io_helpers.shutil.which", return_value=None),
+        ):
+            self.assertEqual(resolve_editor_cmd(), ["vi"])
+
+    def test_copy_to_clipboard_wayland_vs_x11_order(self) -> None:
+        called: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            called.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}, clear=False),
+            mock.patch("core.io_helpers.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("wl-copy", "xclip") else None),
+            mock.patch("core.io_helpers.subprocess.run", side_effect=_fake_run),
+        ):
+            ok, backend = copy_to_clipboard("abc")
+            self.assertTrue(ok)
+            self.assertEqual(backend, "wl-copy")
+
+        called.clear()
+        env_x11 = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+        with (
+            mock.patch.dict(os.environ, env_x11, clear=True),
+            mock.patch("core.io_helpers.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("wl-copy", "xclip") else None),
+            mock.patch("core.io_helpers.subprocess.run", side_effect=_fake_run),
+        ):
+            ok2, backend2 = copy_to_clipboard("abc")
+            self.assertTrue(ok2)
+            self.assertEqual(backend2, "xclip")
+            self.assertEqual(called[0][0], "xclip")
+
+    def test_build_path_candidates_cmd_files_only_and_double_dash_safety(self) -> None:
+        dash_dir = Path("/tmp/-leading-dash")
+        with mock.patch("core.io_helpers.shutil.which", side_effect=lambda b: "/usr/bin/fd" if b == "fd" else None):
+            cmd = build_path_candidates_cmd(dash_dir, files_only=True)
+            self.assertIn("--type", cmd)
+            self.assertIn("f", cmd)
+            self.assertIn("--", cmd)
+            self.assertLess(cmd.index("--"), cmd.index(str(dash_dir)))
+
+        with mock.patch("core.io_helpers.shutil.which", return_value=None):
+            fcmd = build_path_candidates_cmd(dash_dir, files_only=True)
+            self.assertEqual(fcmd[0], "find")
+            self.assertIn("-type", fcmd)
+            self.assertIn("f", fcmd)
+
+    def test_parse_context_paths_quote_aware_and_fzf_colors(self) -> None:
+        raw = '"/tmp/dir,1/a,b.py", \'/tmp/c;d.py\', /tmp/plain.py'
+        parsed = parse_context_paths(raw)
+        self.assertEqual(
+            [str(p) for p in parsed],
+            ["/tmp/dir,1/a,b.py", "/tmp/c;d.py", "/tmp/plain.py"],
+        )
+
+        color_single = build_fzf_color_arg(include_marker=False)
+        color_multi = build_fzf_color_arg(include_marker=True)
+        self.assertTrue(color_single.startswith("--color="))
+        self.assertIn(TOKENS["accentEmitter"], color_single)
+        self.assertIn(TOKENS["metal950"], color_single)
+        self.assertNotIn("marker:", color_single)
+        self.assertIn(f"marker:{TOKENS['success']}", color_multi)
+
+
+class TestRunnerWave2(unittest.TestCase):
+    def test_strip_ansi_st_osc_and_colon_sgr(self) -> None:
+        raw = "\x1b]0;Window Title\x1b\\\x1b[38:2:21:255:255mHELLO\x1b[0m\r\n"
+        self.assertEqual(strip_ansi(raw), "HELLO")
+
+    def test_extract_cost_usd_filters_model_lines_and_bare_billing(self) -> None:
+        self.assertIsNone(extract_cost_usd("> est cost $99.99"))
+        self.assertIsNone(extract_cost_usd("  > inference compute: ~$1.2345"))
+        self.assertIsNone(extract_cost_usd("Monthly Total: $12.34"))
+        self.assertAlmostEqual(extract_cost_usd("est cost $0.0012") or 0.0, 0.0012, places=6)
+        self.assertAlmostEqual(
+            extract_cost_usd("Finished: 1 saved, 0 failed | inference compute: ~$0.0045 (~0.45c)") or 0.0,
+            0.0045,
+            places=6,
+        )
+
+    def test_async_runner_large_line_over_64kib(self) -> None:
+        runner = AsyncProcessRunner()
+        lines: list[str] = []
+
+        async def _go() -> int:
+            res = await runner.run(
+                ["python3", "-c", "print('A' * 102400)"],
+                on_line=lines.append,
+                timeout_s=10.0,
+            )
+            return res.returncode
+
+        rc = asyncio.run(_go())
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines[0]), 102400)
+
+    def test_async_runner_cancel_timeout_and_concurrent_rejection(self) -> None:
+        runner = AsyncProcessRunner()
+
+        # 1. Timeout expiration
+        timeout_lines: list[str] = []
+
+        async def _run_timeout() -> Any:
+            return await runner.run(
+                ["python3", "-c", "import time; time.sleep(30)"],
+                on_line=timeout_lines.append,
+                timeout_s=0.3,
+            )
+
+        res_to = asyncio.run(_run_timeout())
+        self.assertEqual(res_to.returncode, -15)
+        self.assertTrue(res_to.cancelled)
+        self.assertTrue(any("[TIMEOUT]" in ln for ln in timeout_lines))
+
+        # 2. Explicit cancel() + concurrent run rejection
+        async def _run_cancel_and_concurrent() -> tuple[Any, bool]:
+            ready = asyncio.Event()
+
+            def _on_line(line: str) -> None:
+                if line == "READY":
+                    ready.set()
+
+            task = asyncio.create_task(
+                runner.run(
+                    ["python3", "-c", "import time; print('READY', flush=True); time.sleep(30)"],
+                    on_line=_on_line,
+                    timeout_s=15.0,
+                )
+            )
+            await asyncio.wait_for(ready.wait(), timeout=5.0)
+            rejected = False
+            try:
+                await runner.run(["python3", "-c", "print(1)"], on_line=lambda _: None)
+            except RuntimeError:
+                rejected = True
+            cancelled = await runner.cancel()
+            self.assertTrue(cancelled)
+            res_c = await task
+            return res_c, rejected
+
+        res_cancel, rejected = asyncio.run(_run_cancel_and_concurrent())
+        self.assertTrue(rejected)
+        self.assertTrue(res_cancel.cancelled)
+        self.assertFalse(runner.is_running)
+
+
+class TestLLMWorkbenchWave2(unittest.TestCase):
+    def test_resolve_diff_target_blocks_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td) / "repo"
+            cwd.mkdir()
+            outside = Path(td) / "secret.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+
+            p1, _ = _resolve_diff_target("../secret.txt", cwd)
+            p2, _ = _resolve_diff_target(str(outside), cwd)
+            self.assertIsNone(p1)
+            self.assertIsNone(p2)
+
+    def test_pack_context_files_bounded_read_and_oserror_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "big.txt"
+            f.write_text("0123456789ABCDEF", encoding="utf-8")
+            block, count, _, _ = pack_context_files(str(f), max_bytes_per_file=8)
+            self.assertEqual(count, 1)
+            self.assertIn("truncated at 8 bytes", block)
+            self.assertIn("01234567", block)
+            self.assertNotIn("ABCDEF", block)
+
+            # OSError during open skips file gracefully
+            f2 = Path(td) / "err.txt"
+            f2.write_text("abc", encoding="utf-8")
+            with mock.patch.object(Path, "open", side_effect=OSError("perm denied")):
+                b2, c2, _, _ = pack_context_files(str(f2))
+                self.assertEqual(c2, 0)
+                self.assertEqual(b2, "")
+
+    def test_validate_dispatch_unknown_preset_and_unreadable_file(self) -> None:
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        ok_unk, msg_unk = validate_llm_dispatch_inputs(
+            {"preset": "nonexistent-preset", "prompt": "hi", "context_files": ""},
+            presets,
+        )
+        self.assertFalse(ok_unk)
+        self.assertIn("Unknown preset", msg_unk)
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "locked.py"
+            f.write_text("x = 1\n", encoding="utf-8")
+            with mock.patch("core.llm_workbench.os.access", return_value=False):
+                ok_unr, msg_unr = validate_llm_dispatch_inputs(
+                    {"preset": "general", "prompt": "hi", "context_files": str(f)},
+                    presets,
+                )
+                self.assertFalse(ok_unr)
+                self.assertIn("not readable", msg_unr)
+
+    def test_compose_llm_payload_preserves_prefix_for_review_and_pr_summary(self) -> None:
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "mod.py"
+            f.write_text("def f():\n    return 1\n", encoding="utf-8")
+            for pid in ("review-only", "pr-summary"):
+                eff_prompt, _, fcount, _ = compose_llm_payload(
+                    {"preset": pid, "prompt": "Focus on races", "context_files": str(f), "system": ""},
+                    presets,
+                )
+                self.assertEqual(fcount, 1)
+                self.assertIn(presets[pid].prompt_prefix, eff_prompt)
+                self.assertIn("Additional operator instructions:\nFocus on races", eff_prompt)
+
+    def test_preflight_live_reply_over_not_masked_8bit_bump_and_over_1m(self) -> None:
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        with tempfile.TemporaryDirectory() as td:
+            big_file = Path(td) / "big.py"
+            big_file.write_text("x" * 240_000, encoding="utf-8")
+            sess = Path(td) / "session_001.json"
+            sess.write_text(json.dumps([{"role": "user", "content": "y" * 60_000}]), encoding="utf-8")
+
+            st: dict[str, Any] = {
+                "gpu": "L4",
+                "quant": "3bit",
+                "preset": "review-only",
+                "context_files": str(big_file),
+                "prompt": "check",
+                "system": "",
+                "chat_mode": "chat",
+                "session_file": str(sess),
+                "ctx_size": 65536,
+                "max_tokens": 8192,
+            }
+            # 1. OVER is NOT masked by session_bloat_warn
+            est = estimate_preflight_tokens(st, presets, is_live_chat_reply=False)
+            self.assertTrue(est.session_bloat_warn)
+            self.assertEqual(est.status, "OVER")
+            self.assertIn("WASTE:", est.mitigation_summary)
+            self.assertIn("OVER (", est.mitigation_summary)
+
+            # 2. is_live_chat_reply=True suppresses session_bloat_warn
+            est_live = estimate_preflight_tokens(st, presets, is_live_chat_reply=True)
+            self.assertFalse(est_live.session_bloat_warn)
+            self.assertNotIn("WASTE:", est_live.mitigation_summary)
+
+            # 3. 8bit quant on L4 and A10G auto-bumps to L40S
+            for low_gpu in ("L4", "A10G"):
+                st_8bit: dict[str, Any] = {
+                    "gpu": low_gpu,
+                    "quant": "8bit",
+                    "preset": "general",
+                    "context_files": "",
+                    "prompt": "hello",
+                    "system": "",
+                    "chat_mode": "one-shot",
+                    "ctx_size": 65536,
+                    "max_tokens": 4096,
+                }
+                est_8 = estimate_preflight_tokens(st_8bit, presets)
+                self.assertEqual(est_8.recommended_gpu, "L40S")
+                actions_8 = auto_mitigate_llm_state(st_8bit, presets)
+                self.assertEqual(st_8bit["gpu"], "L40S")
+                self.assertTrue(any("8bit quant" in a for a in actions_8))
+
+            # 4. >1M context warning
+            huge_sess = Path(td) / "huge_session.json"
+            huge_sess.write_text(json.dumps([{"role": "user", "content": "z" * 3_300_000}]), encoding="utf-8")
+            st_1m: dict[str, Any] = {
+                "gpu": "L40S",
+                "quant": "3bit",
+                "preset": "general",
+                "context_files": "",
+                "prompt": "continue",
+                "system": "",
+                "chat_mode": "chat",
+                "session_file": str(huge_sess),
+                "ctx_size": 1048576,
+                "max_tokens": 8192,
+            }
+            est_1m = estimate_preflight_tokens(st_1m, presets)
+            self.assertEqual(est_1m.status, "OVER")
+            self.assertIn("exceeds 1M", est_1m.mitigation_summary)
+            acts_1m = auto_mitigate_llm_state(st_1m, presets)
+            self.assertTrue(any("exceeds 1M" in a for a in acts_1m))
+
+    def test_extract_unified_diff_embedded_backticks_multi_block_and_trailing_prose(self) -> None:
+        # 1. Embedded triple backticks inside diff lines do not truncate extraction
+        md_backticks = (
+            "Here is the patch:\n```diff\n"
+            "--- a/doc.md\n"
+            "+++ b/doc.md\n"
+            "@@ -1,2 +1,4 @@\n"
+            " # Title\n"
+            "+```python\n"
+            "+print(1)\n"
+            "+```\n"
+            " end\n"
+            "```\n"
+        )
+        ex1 = extract_unified_diff(md_backticks)
+        self.assertIn("+```python", ex1)
+        self.assertIn("+print(1)", ex1)
+        self.assertIn(" end", ex1)
+
+        # 2. Multi-block diff fences are combined
+        md_multi = (
+            "```diff\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n```\n"
+            "And second file:\n"
+            "```diff\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-y = 1\n+y = 2\n```\n"
+        )
+        ex2 = extract_unified_diff(md_multi)
+        self.assertIn("--- a/a.py", ex2)
+        self.assertIn("--- a/b.py", ex2)
+
+        # 3. Raw unfenced diff strips trailing prose
+        raw_prose = (
+            "Intro text.\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " a = 1\n"
+            "-b = 2\n"
+            "+b = 3\n"
+            "Verification: run python3 -m unittest\n"
+        )
+        ex3 = extract_unified_diff(raw_prose)
+        self.assertIn("+b = 3", ex3)
+        self.assertNotIn("Verification:", ex3)
+
+    def test_reanchor_deleted_dashes_eof_no_newline_and_multi_hunk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # File without trailing newline, containing "-- " comment and two distant sections
+            lines = [
+                "-- old header",
+                "a = 1",
+                "b = 2",
+                *[f"mid_{i} = {i}" for i in range(1, 20)],
+                "tail_a = 10",
+                "tail_b = 20",
+            ]
+            target = d / "sample.sql"
+            target.write_text("\n".join(lines), encoding="utf-8")  # intentionally NO trailing newline
+
+            diff = (
+                "--- a/sample.sql\n"
+                "+++ b/sample.sql\n"
+                "@@ -99,3 +99,3 @@\n"
+                "--- old header\n"
+                "+-- new header\n"
+                " a = 1\n"
+                " b = 2\n"
+                "@@ -150,2 +150,2 @@\n"
+                " tail_a = 10\n"
+                "-tail_b = 20\n"
+                "+tail_b = 99\n"
+                r"\ No newline at end of file" + "\n"
+            )
+            re_diff, count, note = reanchor_unified_diff(diff, d)
+            self.assertIsNotNone(re_diff, note)
+            assert re_diff is not None
+            self.assertEqual(count, 2)
+            self.assertIn("--- old header", re_diff)
+            self.assertIn(r"\ No newline at end of file", re_diff)
+
+            md = d / "out.md"
+            md.write_text(f"```diff\n{diff}```\n", encoding="utf-8")
+            pcheck = verify_and_save_patch(md, repo_root=d)
+            self.assertTrue(pcheck.ok, pcheck.detail)
+            applied, amsg = apply_verified_patch(pcheck)
+            self.assertTrue(applied, amsg)
+            final_text = target.read_text(encoding="utf-8")
+            self.assertIn("-- new header", final_text)
+            self.assertIn("tail_b = 99", final_text)
+            self.assertFalse(final_text.endswith("\n"))
+
+    def test_apply_verified_patch_rejects_unverified_result(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x.patch"
+            p.write_text("dummy", encoding="utf-8")
+            bad = PatchCheckResult(False, p, Path(td), "git apply", "dry-run failed")
+            with mock.patch("core.llm_workbench.subprocess.run") as mrun:
+                ok, msg = apply_verified_patch(bad)
+                self.assertFalse(ok)
+                self.assertIn("Refusing to apply unverified patch", msg)
+                mrun.assert_not_called()
+
+    def test_infer_verify_command_multi_language(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            py_f = d / "a.py"
+            sh_f = d / "b.sh"
+            js_f = d / "c.json"
+            tm_f = d / "d.toml"
+            for p in (py_f, sh_f, js_f, tm_f):
+                p.write_text("x\n", encoding="utf-8")
+            cmd = infer_verify_command(f"{py_f}, {sh_f}, {js_f}, {tm_f}")
+            self.assertIn("python3 -m py_compile", cmd)
+            self.assertIn("bash -n", cmd)
+            self.assertIn("python3 -m json.tool", cmd)
+            self.assertIn("tomllib.loads", cmd)
+
+    def test_continuation_prompt_response_in_prompt_and_console_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td) / "out.md"
+            md.write_text(
+                "# Prompt\n\nPlease fix ## Response parsing\n\n"
+                "## Response (3bit | 20 tok)\n\nreal1\nreal2\nreal3\n",
+                encoding="utf-8",
+            )
+            cont = build_continuation_prompt(md)
+            self.assertIn("real1\nreal2\nreal3", cont)
+            self.assertNotIn("Please fix", cont)
+
+            cont_console = build_continuation_prompt(
+                None,
+                console_text="noise\n> alpha\n> beta\n> gamma\n",
+                session_path=None,
+            )
+            self.assertIn("alpha\nbeta\ngamma", cont_console)
+
+    def test_parse_warm_containers_ascii_pipe_and_overflow_key_order(self) -> None:
+        ascii_table = "| ta-01ABC | ap-01XYZ | qwen4-35b-a3b-cloudroom | running |\n"
+        self.assertEqual(parse_warm_containers(ascii_table), (1, ["qwen4-35b-a3b-cloudroom"]))
+
+        reversed_err = (
+            'llama-server HTTP 400: {"type":"exceed_context_size_error","n_ctx":65536,"n_prompt_tokens":70001}'
+        )
+        self.assertEqual(parse_context_overflow(reversed_err), (70001, 65536))
+
+
+class TestConsoleHUDWave2(unittest.TestCase):
+    def test_firered_and_kandinsky_artifact_stage_and_classify(self) -> None:
+        # FireRed batch
+        fr_ok = "[1/1] OK: photo_2k_s4_001.png (1024x1024 -> 2048x2048 | 4.0s)"
+        fr_fin = "Finished: 1 edited, 0 failed | inference compute: ~$0.0022 (~0.22c) -> /home/u/firered/edited"
+        self.assertEqual(detect_stage("[1/1] Editing photo.png -> photo_2k_s4_001.png ...", "IDLE"), "EDITING")
+        self.assertEqual(detect_stage(fr_fin, "EDITING"), "SAVED")
+        self.assertEqual(classify_console_line(fr_fin), "class:console.ok")
+        sf, sd = extract_saved_artifact(fr_ok, "", "")
+        sf, sd = extract_saved_artifact(fr_fin, sf, sd)
+        self.assertEqual(format_saved_path(sf, sd), "/home/u/firered/edited/photo_2k_s4_001.png")
+
+        # FireRed --combine (`| out=...` fallback)
+        comb_job = "Job: 2 file(s) (multi-ref combined) | mode=high_detail | out=/home/u/firered/edited"
+        comb_ok = "[1/1] OK: ref_ref2_2k_s4_001.png (summary)"
+        cf, cd = extract_saved_artifact(comb_job, "", "")
+        cf, cd = extract_saved_artifact(comb_ok, cf, cd)
+        self.assertEqual(format_saved_path(cf, cd), "/home/u/firered/edited/ref_ref2_2k_s4_001.png")
+
+        # Kandinsky batch/recursive
+        kd_ok = "[1/2] OK: sub/img_x2_c4_001.png (512x512 -> 1024x1024 | x2 c4)"
+        kd_fin = "Finished: 2 upscaled, 0 failed | inference compute: ~$0.0011 -> /home/u/kardinsky/upscaled"
+        self.assertEqual(detect_stage("[1/2] Upscaling img.png -> sub/img_x2_c4_001.png ...", "IDLE"), "UPSCALING")
+        self.assertEqual(detect_stage(kd_fin, "UPSCALING"), "SAVED")
+        self.assertEqual(classify_console_line(kd_fin), "class:console.ok")
+        kf, kd_dir = extract_saved_artifact(kd_ok, "", "")
+        kf, kd_dir = extract_saved_artifact(kd_fin, kf, kd_dir)
+        self.assertEqual(format_saved_path(kf, kd_dir), "/home/u/kardinsky/upscaled/sub/img_x2_c4_001.png")
+
+        # DONE ERR / CANCELLED / generic stream fallback (not cyan)
+        self.assertEqual(classify_console_line("--- DONE [ERR rc=1] 1.2s ---"), "class:console.err")
+        self.assertEqual(classify_console_line("--- DONE [CANCELLED] 0.4s ---"), "class:console.warn")
+        self.assertEqual(classify_console_line("plain stdout message"), "class:console.stream")
+        style = build_prompt_toolkit_style_dict()
+        self.assertNotIn("#15FFFF", style["console"])
+        self.assertNotIn("#15FFFF", style["console.stream"])
+
+    def test_validate_numeric_param_nonfinite_and_all_bounds(self) -> None:
+        for bad_val in (math.nan, math.inf, -math.inf):
+            ok, msg = validate_numeric_param("temperature", bad_val)
+            self.assertFalse(ok)
+            self.assertIn("finite", msg)
+
+        # All 6 bounded params
+        self.assertTrue(validate_numeric_param("creativity", 0)[0])
+        self.assertTrue(validate_numeric_param("creativity", 8)[0])
+        self.assertFalse(validate_numeric_param("creativity", -1)[0])
+        self.assertTrue(validate_numeric_param("steps", 1)[0])
+        self.assertTrue(validate_numeric_param("steps", 50)[0])
+        self.assertFalse(validate_numeric_param("steps", 51)[0])
+        self.assertTrue(validate_numeric_param("temperature", 0.0)[0])
+        self.assertTrue(validate_numeric_param("temperature", 2.0)[0])
+        self.assertFalse(validate_numeric_param("temperature", 2.1)[0])
+        self.assertTrue(validate_numeric_param("max_tokens", 1)[0])
+        self.assertTrue(validate_numeric_param("max_tokens", 131072)[0])
+        self.assertFalse(validate_numeric_param("max_tokens", 0)[0])
+        self.assertFalse(validate_numeric_param("max_tokens", 131073)[0])
+        self.assertTrue(validate_numeric_param("ctx_size", 1024)[0])
+        self.assertTrue(validate_numeric_param("ctx_size", 1048576)[0])
+        self.assertFalse(validate_numeric_param("ctx_size", 512)[0])
+        self.assertFalse(validate_numeric_param("ctx_size", 1048577)[0])
+        self.assertTrue(validate_numeric_param("seed", 2**31 - 1)[0])
+        self.assertFalse(validate_numeric_param("seed", 2**31)[0])
+
+    def test_footer_tokens_dynamic_tab_count_and_states(self) -> None:
+        f1 = "".join(t for _, t in build_workbench_footer_tokens("llm", True, tab_count=1))
+        self.assertIn("1/Tab", f1)
+        f6 = "".join(t for _, t in build_workbench_footer_tokens("llm", True, tab_count=6, has_llm_output=True, has_verified_patch=True))
+        self.assertIn("1-6/Tab", f6)
+        self.assertIn("continue", f6)
+        self.assertIn("apply patch", f6)
+
+
+class TestModalWorkers(unittest.TestCase):
+    def test_empty_modal_gpu_fallback_all_three_workers(self) -> None:
+        modal_stub = _make_mock_modal_module()
+        with mock.patch.dict(os.environ, {"MODAL_GPU": ""}, clear=False):
+            q4 = _load_modal_script("test_modal_qwen4", "tabs/llm/modal_qwen4.py", modal_stub)
+            fr = _load_modal_script("test_modal_firered", "tabs/image-edit/modal_firered_edit.py", modal_stub)
+            kd = _load_modal_script("test_modal_kandinsky", "tabs/upscale/modal_kandinsky_imagesr.py", modal_stub)
+
+        self.assertEqual(q4.GPU_SPEC, ["L4", "L40S", "A100-40GB", "A100-80GB"])
+        self.assertEqual(fr.GPU_SPEC, ["L40S", "A100-40GB", "A100-80GB"])
+        self.assertEqual(kd.GPU_SPEC, ["L4", "A10G", "L40S", "A100-40GB"])
+
+    def test_qwen4_reasoning_streaming_corrupt_session_and_cli_validation(self) -> None:
+        modal_stub = _make_mock_modal_module()
+        q4 = _load_modal_script("test_modal_qwen4_beh", "tabs/llm/modal_qwen4.py", modal_stub)
+
+        # 1. reasoning_content + content streaming
+        worker = q4.Qwen4Worker()
+        worker.base_url = "http://127.0.0.1:8089"
+        worker.gpu_name = "NVIDIA L4"
+        worker.quant = "3bit"
+        sse_lines = [
+            b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": "thought 1"}}]}).encode() + b"\n",
+            b"data: " + json.dumps({"choices": [{"delta": {"reasoning_content": " thought 2"}}]}).encode() + b"\n",
+            b"data: "
+            + json.dumps({"choices": [{"delta": {"content": "answer"}}], "usage": {"completion_tokens": 7}}).encode()
+            + b"\n",
+            b"data: [DONE]\n",
+        ]
+
+        class _FakeResp:
+            def __enter__(self) -> Any:
+                return iter(sse_lines)
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        sq = cast_any(modal_stub).Queue()
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            summary, cost = worker.stream_chat([{"role": "user", "content": "hi"}], sq, reasoning="on")
+        streamed = "".join(payload for kind, payload, _ in sq.items if kind == "tok")
+        self.assertEqual(streamed, "<think>\nthought 1 thought 2\n</think>\n\nanswer")
+        self.assertIn("7 tok", summary)
+        self.assertGreaterEqual(cost, 0.0)
+
+        # 2. Corrupt session_file fails closed (exit 2) without overwriting
+        with tempfile.TemporaryDirectory() as td:
+            corrupt = Path(td) / "corrupt.json"
+            corrupt.write_text("{broken json", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                q4.main(prompt="hi", session_file=str(corrupt), output_dir=td)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertEqual(corrupt.read_text(encoding="utf-8"), "{broken json")
+
+            # 3. CLI validation errors all exit 2
+            bad_calls: list[dict[str, Any]] = [
+                {"prompt": "hi", "quant": "9bit"},
+                {"prompt": "hi", "reasoning": "yes"},
+                {"prompt": "hi", "temperature": -0.5},
+                {"prompt": "hi", "max_tokens": 0},
+                {"prompt": "hi", "ctx_size": 512},
+                {"prompt": "hi", "system_file": str(Path(td) / "no_sys.txt")},
+                {"prompt": "   "},
+            ]
+            for kw in bad_calls:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm_bad:
+                    q4.main(output_dir=td, **kw)
+                self.assertEqual(cm_bad.exception.code, 2, f"expected exit 2 for {kw}")
+
+    def test_firered_cli_validation_image_exts_and_no_24gb_gpus(self) -> None:
+        tabs = {t.tab_id: t for t in load_catalog(ROOT / "tabs")}
+        fr_entry = tabs["image-edit"].entries[0]
+        self.assertNotIn("L4", fr_entry.gpu_choices)
+        self.assertNotIn("A10G", fr_entry.gpu_choices)
+        gpu_param = next(p for p in fr_entry.params if p.name == "gpu")
+        self.assertEqual(gpu_param.choices, ("L40S", "A100-40GB", "A100-80GB"))
+
+        modal_stub = _make_mock_modal_module()
+        fr = _load_modal_script("test_modal_firered_beh", "tabs/image-edit/modal_firered_edit.py", modal_stub)
+        with tempfile.TemporaryDirectory() as td:
+            txt = Path(td) / "note.txt"
+            txt.write_text("not an image", encoding="utf-8")
+            for kw in (
+                {"input_path": str(txt)},
+                {"input_path": str(Path(td) / "missing.png")},
+                {"input_path": td, "steps": 0},
+                {"input_path": td, "steps": 51},
+                {"input_path": td, "style": "invalid"},
+                {"input_path": td, "seed": -2},
+            ):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    fr.main(output_dir=td, **kw)
+                self.assertEqual(cm.exception.code, 2, f"expected exit 2 for {kw}")
+
+    def test_kandinsky_cli_validation_gpu_order_and_exif_transpose(self) -> None:
+        tabs = {t.tab_id: t for t in load_catalog(ROOT / "tabs")}
+        kd_entry = tabs["upscale"].entries[0]
+        self.assertEqual(kd_entry.gpu_choices, ("L4", "A10G", "L40S", "A100-40GB"))
+        gpu_param = next(p for p in kd_entry.params if p.name == "gpu")
+        self.assertEqual(gpu_param.choices, ("L4", "A10G", "L40S", "A100-40GB"))
+
+        kd_src = (ROOT / "tabs" / "upscale" / "modal_kandinsky_imagesr.py").read_text(encoding="utf-8")
+        self.assertIn("ImageOps.exif_transpose", kd_src)
+
+        modal_stub = _make_mock_modal_module()
+        kd = _load_modal_script("test_modal_kandinsky_beh", "tabs/upscale/modal_kandinsky_imagesr.py", modal_stub)
+        with tempfile.TemporaryDirectory() as td:
+            txt = Path(td) / "note.txt"
+            txt.write_text("not an image", encoding="utf-8")
+            for kw in (
+                {"input_path": str(txt)},
+                {"input_path": str(Path(td) / "missing.png")},
+                {"input_path": td, "scale": 3},
+                {"input_path": td, "creativity": -1},
+                {"input_path": td, "creativity": 9},
+            ):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    kd.main(output_dir=td, **kw)
+                self.assertEqual(cm.exception.code, 2, f"expected exit 2 for {kw}")
 
 
 if __name__ == "__main__":
