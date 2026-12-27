@@ -60,6 +60,7 @@ from core.llm_workbench import (
     load_presets,
     next_ctx_tier,
     parse_context_overflow,
+    parse_context_paths,
     parse_warm_containers,
     render_session_transcript,
     validate_llm_dispatch_inputs,
@@ -1292,6 +1293,9 @@ def run_tui(tabs: list[TabSpec]) -> int:
     last_patch_verify_cmd: str = ""
     bloat_confirmed_sig: tuple[str, str, str, int] | None = None
     active_chat_session: str = resumed_startup_session
+    session_context_files: list[Path] = []
+    session_repo_root: Path | None = None
+    session_verify_cmd: str = ""
     auto_verify_cmd_val: str = ""
     warm_containers_count: int | None = None
     warm_containers_apps: list[str] = []
@@ -2374,14 +2378,26 @@ def run_tui(tabs: list[TabSpec]) -> int:
 
     def _sync_session_selection(raw_session: str) -> None:
         nonlocal bloat_confirmed_sig, active_chat_session
+        nonlocal session_context_files, session_repo_root, session_verify_cmd
         bloat_confirmed_sig = None
         cleaned = raw_session.strip()
         if not cleaned:
             active_chat_session = ""
+            session_context_files = []
+            session_repo_root = None
+            session_verify_cmd = ""
             return
+        prev_sess = _norm_path_str(active_chat_session)
         loaded = _load_session_transcript(Path(cleaned), expand=False)
         if not loaded:
             active_chat_session = ""
+            session_context_files = []
+            session_repo_root = None
+            session_verify_cmd = ""
+        elif _norm_path_str(active_chat_session) != prev_sess:
+            session_context_files = []
+            session_repo_root = None
+            session_verify_cmd = ""
 
     def _open_editor_for(app: Any, param: ParamSpec) -> None:
         st = current_state()
@@ -2664,12 +2680,16 @@ def run_tui(tabs: list[TabSpec]) -> int:
     @kb.add("n", filter=not_editing)
     def _new_session(event: Any) -> None:
         nonlocal bloat_confirmed_sig, active_chat_session
+        nonlocal session_context_files, session_repo_root, session_verify_cmd
         nonlocal last_saved_file, last_saved_dir, last_saved_tab_id, last_patch_result, last_patch_verify_cmd
         st = current_state()
         for p in current_entry().params:
             if p.kind == "session" and p.persist_path:
                 bloat_confirmed_sig = None
                 active_chat_session = ""
+                session_context_files = []
+                session_repo_root = None
+                session_verify_cmd = ""
                 applied_auto_bumps.clear()
                 if last_saved_tab_id == "llm":
                     last_saved_file = ""
@@ -2802,6 +2822,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         nonlocal op_stage, last_saved_file, last_saved_dir, last_saved_tab_id
         nonlocal console_expanded, last_patch_result, last_patch_verify_cmd
         nonlocal last_yank_note, last_yank_at, bloat_confirmed_sig
+        nonlocal session_context_files, session_repo_root, session_verify_cmd
         if runner.is_running or (active_task is not None and not active_task.done()):
             append_console("[WARN] Job already running. Press [c] or [x] to cancel first.")
             return
@@ -2818,6 +2839,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
         dispatched_session_file = str(st.get("session_file", "") or "")
         dispatched_prompt = str(st.get("prompt", "") or "")
         dispatched_context_files = str(st.get("context_files", "") or "")
+        dispatched_ctx_paths: list[Path] = parse_context_paths(dispatched_context_files)
         dispatched_verify_cmd = str(st.get("verify_cmd", "") or "").strip()
         dispatched_repo_root: Path | None = None
 
@@ -2862,10 +2884,21 @@ def run_tui(tabs: list[TabSpec]) -> int:
                 applied_auto_bumps[:] = [b for b in applied_auto_bumps if not b.startswith(("AUTO: L", "AUTO: A"))]
                 applied_auto_bumps.append(tag_gpu)
             preset_obj = llm_presets.get(dispatched_preset_id)
-            if preset_obj is not None and preset_obj.expects_diff:
+            if dispatched_ctx_paths:
                 _, _, _, dispatched_repo_root = compose_llm_payload(st, llm_presets)
-                if not dispatched_verify_cmd and dispatched_context_files:
+                if not dispatched_verify_cmd:
                     dispatched_verify_cmd = infer_verify_command(dispatched_context_files)
+                if dispatched_chat_mode == "chat":
+                    session_context_files = list(dispatched_ctx_paths)
+                    session_repo_root = dispatched_repo_root
+                    session_verify_cmd = dispatched_verify_cmd
+            elif live_reply and dispatched_chat_mode == "chat":
+                if session_context_files:
+                    dispatched_ctx_paths = list(session_context_files)
+                if session_repo_root is not None:
+                    dispatched_repo_root = session_repo_root
+                if not dispatched_verify_cmd and session_verify_cmd:
+                    dispatched_verify_cmd = session_verify_cmd
 
         argv, extra_env = build_command(
             entry,
@@ -2964,7 +2997,10 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     preset_obj = llm_presets.get(dispatched_preset_id)
                     if preset_obj is not None and preset_obj.expects_diff:
                         pcheck = await asyncio.to_thread(
-                            verify_and_save_patch, Path(saved_path), repo_root=dispatched_repo_root
+                            verify_and_save_patch,
+                            Path(saved_path),
+                            repo_root=dispatched_repo_root,
+                            context_files=dispatched_ctx_paths,
                         )
                         last_patch_result = pcheck
                         last_patch_verify_cmd = dispatched_verify_cmd

@@ -2602,5 +2602,120 @@ class TestPrePushHardeningChecks(unittest.TestCase):
         )
 
 
+class TestPatchTargetResolutionAndSessionContext(unittest.TestCase):
+    def test_single_attached_file_alias_drifted_hunks_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            target = td_path / "m3u8.user.js"
+            filler = [f"// filler line {i}" for i in range(1, 2201)]
+            file_lines = [
+                "// ==UserScript==",
+                "// @name         4ndr0tools - m3u8++",
+                "// @grant        GM_download",
+                "// @run-at       document-start",
+                "// ==/UserScript==",
+                *filler,
+                "const barBtn = bar.querySelector('.number-indicator');",
+                "function initWidget() {",
+                "    rootDiv.style.display = 'none';",
+                "}",
+            ]
+            target.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+
+            # LLM hallucinates filename from @name, drifts line numbers by ~2100 lines, and miscounts hunks
+            md = td_path / "reply.md"
+            md.write_text(
+                "```diff\n"
+                "--- a/4ndr0tools - m3u8++.user.js\n"
+                "+++ b/4ndr0tools - m3u8++.user.js\n"
+                "@@ -2,3 +2,5 @@\n"
+                " // @grant        GM_download\n"
+                "+// @grant        GM_registerMenuCommand\n"
+                " // @run-at       document-start\n"
+                "@@ -109,3 +110,9 @@\n"
+                " const barBtn = bar.querySelector('.number-indicator');\n"
+                "+rootDiv.style.right = '10px';\n"
+                "+rootDiv.style.bottom = '10px';\n"
+                " function initWidget() {\n"
+                "```\n",
+                encoding="utf-8",
+            )
+
+            res = verify_and_save_patch(md, repo_root=None, context_files=[target])
+            self.assertTrue(res.ok, res.detail)
+            self.assertIn("auto-reanchored 2 hunk(s)", res.detail)
+            self.assertIsNotNone(res.patch_path)
+            assert res.patch_path is not None
+            patch_txt = res.patch_path.read_text(encoding="utf-8")
+            self.assertIn("--- a/m3u8.user.js", patch_txt)
+            self.assertIn("+++ b/m3u8.user.js", patch_txt)
+            self.assertTrue(md.with_suffix(".raw.patch").is_file())
+
+            ok, msg = apply_verified_patch(res)
+            self.assertTrue(ok, msg)
+            updated = target.read_text(encoding="utf-8")
+            self.assertIn("GM_registerMenuCommand", updated)
+            self.assertIn("rootDiv.style.right = '10px';", updated)
+
+    def test_subdirectory_attached_file_and_ambiguous_basename_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "dist").mkdir()
+            src_file = repo / "src" / "tool.user.js"
+            dist_file = repo / "dist" / "tool.user.js"
+            body = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
+            src_file.write_text(body, encoding="utf-8")
+            dist_file.write_text(body, encoding="utf-8")
+
+            # LLM drops src/ prefix in diff header
+            raw_diff = (
+                "--- a/tool.user.js\n"
+                "+++ b/tool.user.js\n"
+                "@@ -1,3 +1,3 @@\n"
+                " const a = 1;\n"
+                "-const b = 2;\n"
+                "+const b = 42;\n"
+                " const c = 3;\n"
+            )
+
+            # Without context_files, ambiguous src/ vs dist/ MUST fail closed
+            re_none, _, note = reanchor_unified_diff(raw_diff, repo)
+            self.assertIsNone(re_none)
+            self.assertIn("not found", note)
+
+            # With context_files specifying src/tool.user.js, resolves deterministically
+            re_ok, hunks, _ = reanchor_unified_diff(raw_diff, repo, context_files=[src_file])
+            self.assertIsNotNone(re_ok)
+            assert re_ok is not None
+            self.assertEqual(hunks, 1)
+            self.assertIn("--- a/src/tool.user.js", re_ok)
+            self.assertIn("+++ b/src/tool.user.js", re_ok)
+
+            # Unique nested file resolves even without context_files
+            unique_file = repo / "src" / "unique_mod.js"
+            unique_file.write_text(body, encoding="utf-8")
+            resolved_p, resolved_rel = _resolve_diff_target("unique_mod.js", repo)
+            self.assertEqual(resolved_p, unique_file.resolve())
+            self.assertEqual(resolved_rel, "src/unique_mod.js")
+
+            # Traversal still blocked even when context_files is provided
+            bad_p, _ = _resolve_diff_target("../tool.user.js", repo, context_files=[src_file], single_file_diff=True)
+            self.assertIsNone(bad_p)
+
+    def test_tui_session_context_and_presets_verbatim_path_rules(self) -> None:
+        app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
+        self.assertIn("session_context_files", app_src)
+        self.assertIn("session_repo_root", app_src)
+        self.assertIn("context_files=dispatched_ctx_paths", app_src)
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        for pid in ("audit-diff", "refactor-diff"):
+            self.assertIn(pid, presets)
+            sys_prompt = presets[pid].system_prompt
+            self.assertIn("=== FILE: <path> ===", sys_prompt)
+            self.assertIn("@name", sys_prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

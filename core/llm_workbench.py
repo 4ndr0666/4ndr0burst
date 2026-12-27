@@ -12,6 +12,7 @@ import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
 from core.io_helpers import atomic_write_text
@@ -637,8 +638,73 @@ def _clean_diff_path(raw: str) -> str:
     return s
 
 
-def _resolve_diff_target(rel_path: str, cwd: Path) -> tuple[Path | None, str]:
-    """Resolve a diff path strictly within cwd, falling back to a flat basename match inside cwd."""
+_SKIP_WALK_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+})
+
+
+def _format_rel_label(target: Path, cwd_resolved: Path) -> str:
+    """Return path relative to cwd_resolved when inside it, otherwise target.name."""
+    try:
+        return str(target.relative_to(cwd_resolved))
+    except ValueError:
+        return target.name
+
+
+def _find_unique_basename_under(
+    cwd_resolved: Path,
+    basename: str,
+    *,
+    max_dirs: int = 2000,
+) -> Path | None:
+    """Return the unique file named basename under cwd_resolved, or None if missing/ambiguous."""
+    if not basename or "/" in basename or "\\" in basename:
+        return None
+    matches: list[Path] = []
+    dirs_seen = 0
+    for root, dirs, files in os.walk(cwd_resolved):
+        dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS and not d.startswith(".")]
+        dirs_seen += 1
+        if dirs_seen > max_dirs:
+            return None
+        if basename in files:
+            candidate = (Path(root) / basename).resolve()
+            try:
+                candidate.relative_to(cwd_resolved)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                matches.append(candidate)
+                if len(matches) > 1:
+                    return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_diff_target(
+    rel_path: str,
+    cwd: Path,
+    *,
+    context_files: Sequence[Path] | None = None,
+    single_file_diff: bool = False,
+) -> tuple[Path | None, str]:
+    """Resolve a diff path deterministically with fail-closed security and attached-file awareness.
+
+    Resolution order:
+    1. Direct path strictly inside cwd.
+    2. Exact suffix or unique basename match among explicitly attached context_files.
+    3. Single-file fallback: when the diff targets 1 file and exactly 1 context_file was attached
+       (handles LLMs hallucinating a filename from internal metadata like @name).
+    4. Flat basename match directly inside cwd.
+    5. Bounded recursive unique-basename search under cwd (fails closed on >1 match).
+    """
     if not rel_path:
         return None, rel_path
     rel_obj = Path(rel_path)
@@ -653,6 +719,35 @@ def _resolve_diff_target(rel_path: str, cwd: Path) -> tuple[Path | None, str]:
         except ValueError:
             return None, rel_path
 
+    attached: list[Path] = []
+    if context_files:
+        seen_cf: set[Path] = set()
+        for raw_cf in context_files:
+            try:
+                cf_res = raw_cf.expanduser().resolve()
+            except OSError:
+                continue
+            if cf_res.is_file() and cf_res not in seen_cf:
+                seen_cf.add(cf_res)
+                attached.append(cf_res)
+
+    if attached:
+        rel_parts = rel_obj.parts
+        suffix_hits = [
+            cf for cf in attached if len(cf.parts) >= len(rel_parts) and cf.parts[-len(rel_parts) :] == rel_parts
+        ]
+        if len(suffix_hits) == 1:
+            return suffix_hits[0], _format_rel_label(suffix_hits[0], cwd_resolved)
+
+        base = rel_obj.name
+        if base:
+            base_hits = [cf for cf in attached if cf.name == base]
+            if len(base_hits) == 1:
+                return base_hits[0], _format_rel_label(base_hits[0], cwd_resolved)
+
+        if single_file_diff and len(attached) == 1:
+            return attached[0], _format_rel_label(attached[0], cwd_resolved)
+
     base = rel_obj.name
     if base:
         flat = (cwd_resolved / base).resolve()
@@ -661,6 +756,9 @@ def _resolve_diff_target(rel_path: str, cwd: Path) -> tuple[Path | None, str]:
                 return flat, str(flat.relative_to(cwd_resolved))
             except ValueError:
                 return None, rel_path
+        unique_sub = _find_unique_basename_under(cwd_resolved, base)
+        if unique_sub is not None:
+            return unique_sub, _format_rel_label(unique_sub, cwd_resolved)
     return None, rel_path
 
 
@@ -786,7 +884,12 @@ def _is_file_header_boundary(lines: list[str], idx: int) -> bool:
     return line.startswith("--- ") and idx + 1 < len(lines) and lines[idx + 1].startswith("+++ ")
 
 
-def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, str]:
+def reanchor_unified_diff(
+    diff_text: str,
+    cwd: Path,
+    *,
+    context_files: Sequence[Path] | None = None,
+) -> tuple[str | None, int, str]:
     """Deterministically re-anchor drifted LLM unified-diff hunks against real files on disk.
 
     Returns (canonical_diff_or_None, reanchored_hunk_count, detail_message).
@@ -798,6 +901,16 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
     idx = 0
     n = len(lines)
     parsed_any_file = False
+
+    file_header_count = 0
+    scan_i = 0
+    while scan_i < n:
+        if lines[scan_i].startswith("--- ") and scan_i + 1 < n and lines[scan_i + 1].startswith("+++ "):
+            file_header_count += 1
+            scan_i += 2
+        else:
+            scan_i += 1
+    single_file_diff = file_header_count == 1
 
     while idx < n:
         line = lines[idx]
@@ -854,7 +967,12 @@ def reanchor_unified_diff(diff_text: str, cwd: Path) -> tuple[str | None, int, s
         if old_clean == "/dev/null" or new_clean == "/dev/null":
             return None, 0, "New/deleted file diff cannot be auto-reanchored."
 
-        target_path, rel_label = _resolve_diff_target(new_clean or old_clean, cwd)
+        target_path, rel_label = _resolve_diff_target(
+            new_clean or old_clean,
+            cwd,
+            context_files=context_files,
+            single_file_diff=single_file_diff,
+        )
         if target_path is None:
             return None, 0, f"Target file not found under {cwd}: {new_clean or old_clean}"
 
@@ -935,6 +1053,7 @@ def verify_and_save_patch(
     saved_md_path: Path,
     *,
     repo_root: Path | None = None,
+    context_files: Sequence[Path] | None = None,
 ) -> PatchCheckResult:
     """Extract unified diff from saved_md_path, save sibling .patch, and dry-run git apply --check --recount."""
     md_file = saved_md_path.expanduser()
@@ -948,7 +1067,19 @@ def verify_and_save_patch(
     patch_path = md_file.with_suffix(".patch")
     atomic_write_text(patch_path, diff_text)
 
-    cwd = repo_root if (repo_root is not None and repo_root.is_dir()) else Path.cwd()
+    ctx_list = list(context_files) if context_files else []
+    if repo_root is not None and repo_root.is_dir():
+        cwd = repo_root
+    else:
+        cwd = Path.cwd()
+        for cf in ctx_list:
+            try:
+                cf_res = cf.expanduser().resolve()
+            except OSError:
+                continue
+            if cf_res.is_file():
+                cwd = find_git_root(cf_res) or cf_res.parent
+                break
     apply_cmd = f"git -C {shlex.quote(str(cwd))} apply --recount --ignore-whitespace {shlex.quote(str(patch_path))}"
 
     git_bin = shutil.which("git")
@@ -969,7 +1100,9 @@ def verify_and_save_patch(
         return PatchCheckResult(True, patch_path, cwd, apply_cmd, "git apply --check --recount PASS")
 
     err = _first_error_line(proc)
-    reanchored_diff, hunk_count, reanchor_note = reanchor_unified_diff(diff_text, cwd)
+    reanchored_diff, hunk_count, reanchor_note = reanchor_unified_diff(
+        diff_text, cwd, context_files=ctx_list
+    )
     if reanchored_diff is not None:
         raw_backup = md_file.with_suffix(".raw.patch")
         atomic_write_text(raw_backup, diff_text)
