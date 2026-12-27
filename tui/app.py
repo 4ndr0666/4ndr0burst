@@ -748,7 +748,12 @@ def build_active_state_tokens(
         out.extend([("class:param.key", " gpu "), ("class:param.val", f"{gpu_label}\n")])
     inp_raw = str(state.get("input_path", "") or "").strip()
     if inp_raw:
-        inp_name = truncate_with_ellipsis(Path(inp_raw).name or inp_raw, 18)
+        inp_paths = parse_context_paths(inp_raw)
+        if len(inp_paths) > 1:
+            inp_name = f"{len(inp_paths)} files"
+        else:
+            single_p = inp_paths[0] if inp_paths else Path(inp_raw)
+            inp_name = truncate_with_ellipsis(single_p.name or inp_raw, 18)
         out.extend([("class:param.key", " input "), ("class:param.val", f"{inp_name}\n")])
     if "scale" in state:
         out.extend([
@@ -1049,13 +1054,24 @@ def validate_entry_dispatch_inputs(
     """Fail-closed pre-flight input check across all Modal tabs before dispatching."""
     if entry.tab_id == "llm":
         return validate_llm_dispatch_inputs(state, llm_presets)
-    if any(p.name == "input_path" for p in entry.params):
+    inp_param = next((p for p in entry.params if p.name == "input_path"), None)
+    if inp_param is not None:
         raw = str(state.get("input_path", "") or "").strip()
         if not raw:
-            return False, "[WARN] Select an Input File/Dir (Space/Enter) before running."
-        p = Path(raw).expanduser()
-        if not p.exists():
-            return False, f"[WARN] Input File/Dir not found: {p}"
+            return False, f"[WARN] Select {inp_param.label} (Space/Enter) before running."
+        if inp_param.kind == "files":
+            paths = parse_context_paths(raw)
+            if not paths:
+                return False, f"[WARN] Select {inp_param.label} (Space/Enter) before running."
+            missing = [str(p) for p in paths if not p.exists()]
+            if missing:
+                preview = ", ".join(Path(m).name for m in missing[:3])
+                suffix = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
+                return False, f"[WARN] {inp_param.label} not found: {preview}{suffix}"
+        else:
+            p = Path(raw).expanduser()
+            if not p.exists():
+                return False, f"[WARN] Input File/Dir not found: {p}"
     return True, ""
 
 
@@ -2476,6 +2492,7 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     picked, selected = pick_paths_with_fzf(
                         cur_val,
                         prompt_label=param.label.upper(),
+                        files_only=(param.name != "input_path"),
                     )
                 else:
                     picked, selected = pick_path_with_fzf(

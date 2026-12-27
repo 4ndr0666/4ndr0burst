@@ -21,7 +21,7 @@ from core.io_helpers import (
     latest_or_new_session,
     write_transport_file,
 )
-from core.llm_workbench import PromptPreset, compose_llm_payload, load_presets
+from core.llm_workbench import PromptPreset, compose_llm_payload, load_presets, parse_context_paths
 
 GPU_HOURLY_USD: dict[str, float] = {
     "L4": 0.74,
@@ -440,6 +440,19 @@ def build_command(
         elif p.kind == "session":
             if chat_mode == "chat" and str(val or "").strip():
                 cmd.extend([p.flag, str(Path(str(val)).expanduser())])
+        elif p.kind == "files":
+            sval = str(val).strip() if val is not None else ""
+            if sval != "":
+                paths = parse_context_paths(sval)
+                if len(paths) > 1:
+                    if materialize_files:
+                        manifest_text = "\n".join(str(x) for x in paths) + "\n"
+                        tf = write_transport_file(manifest_text, tag=f"{entry.entry_id}_manifest")
+                        cmd.extend(["--manifest", str(tf)])
+                    else:
+                        cmd.extend(["--manifest", f"<{len(paths)} files>"])
+                elif len(paths) == 1:
+                    cmd.extend([p.flag, str(paths[0])])
         elif p.kind == "path":
             sval = str(val).strip() if val is not None else ""
             if sval != "":

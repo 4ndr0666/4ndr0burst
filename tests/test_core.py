@@ -2717,5 +2717,58 @@ class TestPatchTargetResolutionAndSessionContext(unittest.TestCase):
             self.assertIn("@name", sys_prompt)
 
 
+class TestUpscaleMultiSelectBatch(unittest.TestCase):
+    def test_upscale_input_path_multi_select_manifest_and_validation(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+        kd = by_id["upscale"].entries[0]
+        kd_params = {p.name: p for p in kd.params}
+        self.assertEqual(kd_params["input_path"].kind, "files")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            img1 = d / "shot one.png"
+            img2 = d / "shot_two.jpg"
+            sub = d / "nested"
+            sub.mkdir()
+            img3 = sub / "shot_three.webp"
+            for p in (img1, img2, img3):
+                p.write_bytes(b"fake")
+
+            raw_multi = f'"{img1}", {img2}, {sub}'
+            st = initial_state_for_entry(kd)
+            st["input_path"] = raw_multi
+
+            # Validation passes when all paths exist, fails closed when any path is missing
+            ok, msg = validate_entry_dispatch_inputs(kd, st, {})
+            self.assertTrue(ok, msg)
+
+            st_bad = dict(st, input_path=f"{img1}, {d / 'missing.png'}")
+            ok_bad, msg_bad = validate_entry_dispatch_inputs(kd, st_bad, {})
+            self.assertFalse(ok_bad)
+            self.assertIn("missing.png", msg_bad)
+
+            # Preview mode emits --manifest <3 files>
+            cmd_preview, _ = build_command(kd, st, materialize_files=False)
+            self.assertIn("--manifest", cmd_preview)
+            self.assertNotIn("--input-path", cmd_preview)
+            self.assertEqual(cmd_preview[cmd_preview.index("--manifest") + 1], "<3 files>")
+
+            # Materialized mode writes newline-delimited manifest transport file
+            cmd_real, _ = build_command(kd, st, materialize_files=True)
+            self.assertIn("--manifest", cmd_real)
+            manifest_path = Path(cmd_real[cmd_real.index("--manifest") + 1])
+            self.assertTrue(manifest_path.is_file())
+            lines = manifest_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [str(img1), str(img2), str(sub)])
+
+            # Single file still emits --input-path
+            st_single = dict(st, input_path=str(img1))
+            cmd_single, _ = build_command(kd, st_single, materialize_files=False)
+            self.assertIn("--input-path", cmd_single)
+            self.assertNotIn("--manifest", cmd_single)
+            self.assertEqual(cmd_single[cmd_single.index("--input-path") + 1], str(img1))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -274,15 +274,28 @@ def main(
             for line in mpath.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        missing = [f for f in raw_entries if not f.is_file()]
+        missing = [f for f in raw_entries if not f.exists()]
         if missing:
             print(f"Error: manifest contains missing file(s): {', '.join(str(m) for m in missing[:3])}", file=sys.stderr, flush=True)
             raise SystemExit(2)
-        unsupported = [f for f in raw_entries if f.suffix.lower() not in IMAGE_EXTS]
-        if unsupported:
-            print(f"Error: manifest contains unsupported image file(s): {', '.join(str(u) for u in unsupported[:3])}", file=sys.stderr, flush=True)
-            raise SystemExit(2)
-        files = raw_entries
+        expanded: list[Path] = []
+        seen_paths: set[Path] = set()
+        for entry_p in raw_entries:
+            if entry_p.is_dir():
+                for found in _collect_inputs(str(entry_p), pattern=pattern, recursive=recursive):
+                    key = found.resolve()
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        expanded.append(found)
+            else:
+                if entry_p.suffix.lower() not in IMAGE_EXTS:
+                    print(f"Error: manifest contains unsupported image file(s): {entry_p}", file=sys.stderr, flush=True)
+                    raise SystemExit(2)
+                key = entry_p.resolve()
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    expanded.append(entry_p)
+        files = expanded
         src_root = None
     elif input_path:
         try:
