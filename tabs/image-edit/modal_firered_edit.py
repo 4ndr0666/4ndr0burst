@@ -88,7 +88,7 @@ def _gpu_rate_per_sec(gpu_name: str) -> float:
     if "L40S" in u:
         gpu_hr = 1.99
     elif "L4" in u:
-        gpu_hr = 0.80
+        gpu_hr = 0.74
     elif "A100" in u and "80" in u:
         gpu_hr = 2.69
     elif "A100" in u:
@@ -190,7 +190,7 @@ class FireRedEditWorker:
         t_cached = t_snap.is_dir() and any(t_snap.iterdir())
         p_cached = p_snap.is_dir() and any(p_snap.iterdir())
         print(
-            f"[worker] Loading FireRed on {self.gpu_name} ({vram_gb:.1f} GB VRAM, cached={t_cached and p_cached})...",
+            f"[WORKER] Loading FireRed on {self.gpu_name} ({vram_gb:.1f} GB VRAM, cached={t_cached and p_cached})...",
             flush=True,
         )
 
@@ -200,11 +200,11 @@ class FireRedEditWorker:
             device_map={"": self.device},
         )
         if not t_cached:
-            print("[worker] Committing transformer weights to Modal Volume...", flush=True)
+            print("[WORKER] Committing transformer weights to Modal Volume...", flush=True)
             hf_cache_vol.commit()
         n_patched = _patch_fp8_modules(transformer)
         transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
-        print(f"[worker] FP8 transformer ready ({n_patched} modules patched).", flush=True)
+        print(f"[WORKER] FP8 transformer ready ({n_patched} modules patched).", flush=True)
 
         self.pipe = QwenImageEditPlusPipeline.from_pretrained(
             PIPELINE_ID,
@@ -212,7 +212,7 @@ class FireRedEditWorker:
             torch_dtype=torch.bfloat16,
         )
         if not p_cached:
-            print("[worker] Committing pipeline weights to Modal Volume...", flush=True)
+            print("[WORKER] Committing pipeline weights to Modal Volume...", flush=True)
             hf_cache_vol.commit()
 
         # encode_prompt only reads hidden_states; dropping lm_head frees ~1 GB VRAM.
@@ -230,12 +230,12 @@ class FireRedEditWorker:
             self.pipe.text_encoder.to(self.device)
         else:
             print(
-                f"[worker] {vram_gb:.1f} GiB VRAM (<50 GiB): text_encoder will offload after step 0.",
+                f"[WORKER] {vram_gb:.1f} GiB VRAM (<50 GiB): text_encoder will offload after step 0.",
                 flush=True,
             )
 
         self.loaded_styles: set[str] = set()
-        print("[worker] Model ready on CUDA.", flush=True)
+        print("[WORKER] Model ready on CUDA.", flush=True)
 
     def _ensure_style_lora(self, style) -> None:
         if not style.uses_lora or style.key in self.loaded_styles:
@@ -247,7 +247,7 @@ class FireRedEditWorker:
             / "snapshots"
         )
         was_cached = lora_snap.is_dir() and any(lora_snap.iterdir())
-        print(f"[worker] Lazy-loading style LoRA: {style.key} (cached={was_cached})...", flush=True)
+        print(f"[WORKER] Lazy-loading style LoRA: {style.key} (cached={was_cached})...", flush=True)
         self.pipe.load_lora_weights(
             style.repo,
             weight_name=style.weight_name,
@@ -477,8 +477,9 @@ def main(
     out_root.mkdir(parents=True, exist_ok=True)
 
     worker = FireRedEditWorker()
+    file_label = f"{len(files)} file" if len(files) == 1 else f"{len(files)} files"
     print(
-        f"Job: {len(files)} file(s) ({'multi-ref combined' if combine else 'per-image'})"
+        f"Job: {file_label} ({'multi-ref combined' if combine else 'per-image'})"
         f" | mode={DEFAULT_MODE} | steps={steps} | style={style} | seed={'random' if seed < 0 else seed}"
         f" | out={out_root.resolve()}",
         flush=True,
@@ -487,7 +488,8 @@ def main(
     if combine:
         stem = f"{files[0].stem}_ref{len(files)}"
         out_path = _next_output_path(out_root, stem, steps, style)
-        print(f"[1/1] Editing {len(files)} reference image(s) -> {out_path.name} ...", flush=True)
+        ref_label = f"{len(files)} reference image" if len(files) == 1 else f"{len(files)} reference images"
+        print(f"[1/1] Editing {ref_label} -> {out_path.name} ...", flush=True)
         try:
             out_bytes, summary, est_usd = worker.edit_bytes.remote(
                 [p.read_bytes() for p in files],

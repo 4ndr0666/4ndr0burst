@@ -14,19 +14,19 @@ Unified `linutil`-style terminal workbench for scale-to-zero Modal GPU runners. 
 - **`core/`** *(pure Python 3.11+ stdlib — zero third-party dependencies)*:
   - `catalog.py`: Declarative `tomllib` loader for `tabs/tabs.toml` and `tabs/<tab>/tab_data.toml`, precondition checks, and command builder.
   - `llm_workbench.py`: Declarative `presets.toml` loader, multi-file context packer, pre-flight token budget estimator, unified `git diff -u` extractor, `git apply --check --recount` verifier, anchored continuation builder, and warm-container status parser.
-  - `runner.py`: Shared non-TTY async subprocess streamer (`stdin=DEVNULL`, `NO_COLOR=1`, `TERM=dumb`, ANSI stripping, USD cost parser, `SIGTERM -> SIGKILL` cancel).
+  - `runner.py`: Shared non-TTY async subprocess streamer (`stdin=DEVNULL`, `NO_COLOR=1`, `TERM=dumb`, ANSI stripping, structured `\x1e` `StreamLine` assistant tagging, role-aware USD cost parser, `SIGTERM -> SIGKILL` cancel).
   - `io_helpers.py`: `$EDITOR` prompt transport, persisted `system_prompt.txt`, `fzf` single & multi-select path pickers, Wayland/X11 clipboard yank, `lf`-style `$EDITOR` launch, atomic `.tmp + os.replace()` writes, and auto-incrementing `_001`/`_002` naming.
-  - `theme_3lg.py`: Canonical `3lectric6lass v1.2` 24-bit TrueColor palette (`#0D1419` root, `#111A20` panel, `#080D11` recess, `#15FFFF` active filament only).
-- **`tui/app.py`**: Thin `prompt_toolkit` presentation layer (`ColorDepth.TRUE_COLOR`, auto-expanding `HUD-ZOOM` console, `ConsoleLexer` cyan model output vs. dim Modal logs, live `● HOT` / `○ COLD` container badge, and `run_in_terminal()` `$EDITOR`/`fzf` handoffs).
+  - `theme_3lg.py`: Canonical `3lectric6lass v1.2` 24-bit TrueColor palette (`#0D1419` root, `#111A20` panel, `#080D11` recess, `#15FFFF` active filament only, focused/unfocused border contrast, debossed `keycap`, `badge.warm`, `sidebar.header`, and `console.gutter`).
+- **`tui/app.py`**: Thin `prompt_toolkit` presentation layer (`ColorDepth.TRUE_COLOR`, `Ψ 4NDR0BURST v0.2.0` header with single canonical `STAGE:` and split `BOOT`/`PREFILL`/`GEN` stopwatch, `// LLM ACTIONS` + `// ACTIVE STATE` sidebar panels, responsive `<120`-col auto-collapse & `z zoom` ↔ `z unzoom`, word-boundary console wrapping with hanging `>` gutter & copy-safe URLs, logical-line yank, abbreviated `$ modal run` echo with full command logged to `~/.cache/4ndr0burst/exec_debug.log`, tail-locked scrollbar, unified `● HOT`/`● WARM`/`○ COLD` status, and `run_in_terminal()` `$EDITOR`/`fzf` handoffs).
 - **`tabs/`**: Standalone Modal runners (`modal_qwen4.py`, `modal_firered_edit.py`, `modal_kandinsky_imagesr.py`), declarative `tab_data.toml` manifests, and `tabs/llm/presets.toml`. Every `modal_*.py` remains 100% runnable standalone via `modal run`.
 
 ## Cost & Offload Matrix
 
 | Tab / Runner | Default GPU | Hourly Rate | Scale-to-Zero | Key Offload / Optimization |
 | :--- | :--- | :--- | :--- | :--- |
-| `llm/qwen4-abliterated` | `L4` | $0.80/hr | 20s | `-ot per_layer_token_embd=CPU`, `Q8_0` KV cache, `-fa on`, `.spawn()` + `modal.Queue.ephemeral()` streaming |
-| `image-edit/firered-edit` | `L40S` | $1.99/hr | 20s | Step-0 `text_encoder` CPU offload (`te_on_gpu` guard), `HF_XET_HIGH_PERFORMANCE=1` |
-| `upscale/kandinsky-sr` | `L4` | $0.80/hr | 20s | `L4`-first fallback, TF32, `snapshots` volume cache check |
+| `llm/qwen4-abliterated` | `L4` | $0.74/hr GPU ($0.000206/s; ~$1.18/hr container total w/ 4 CPU + 32 GiB RAM) | 20s | `-ot per_layer_token_embd=CPU`, `Q8_0` KV cache, `-fa on`, `max_containers=1`, `.spawn()` + `modal.Queue.ephemeral()` streaming |
+| `image-edit/firered-edit` | `L40S` | $1.99/hr GPU (~$2.06/hr baseline container) | 20s | Step-0 `text_encoder` CPU offload (`te_on_gpu` guard), `L40S` floor, `max_containers=1`, `HF_XET_HIGH_PERFORMANCE=1` |
+| `upscale/kandinsky-sr` | `L4` | $0.74/hr GPU ($0.000206/s; ~$0.81/hr baseline container) | 20s | `L4`-first fallback, `max_containers=1`, TF32, `snapshots` volume cache check |
 | `ops/*` | `LOCAL` | $0.00/hr | n/a | Read-only `modal container list`, `billing summary/report`, `app list`, `volume list`, `profile current` |
 
 ## Quick Start (Arch Linux)
@@ -46,7 +46,7 @@ python3 -m unittest discover -s tests -v
 
 ## Keybindings
 
-### Workbench
+### Workbench (`// LLM ACTIONS` & `// ACTIVE STATE` in Sidebar)
 - `1`–`4` / `Tab` / `Shift+Tab`: Switch tab (`LLM`, `Image Edit`, `Upscale`, `Ops / Cost`)
 - `m`: Cycle model within the active tab
 - `↑`/`↓` *(or `j`/`k`)*: Select parameter (or select command on `Ops / Cost`)
@@ -55,21 +55,23 @@ python3 -m unittest discover -s tests -v
 - `e` / `s` / `u`: `$EDITOR` user prompt (or selected text file) / persisted system prompt / clear system prompt
 - `o`: Toggle `Session Mode` (`one-shot` ↔ `chat`) to drop prior history and save credits on preset runs
 - `n`: Rotate to next numbered chat session (`session_NNN.json`, never overwrites)
-- `t`: Load and view the active `Session File` transcript in the expanded console
+- `t`: `transcript (TUI)` — load and view the active `Session File` transcript inside the expanded TUI console
+- `O` *(Shift+O)*: `open .md (nvim)` — open the last saved `.md`/text output file (or logical console scratch buffer) directly in `$EDITOR` (`nvim`)
 - `C` *(Shift+C)*: Load anchored continuation prompt from the last saved LLM response, active session, or console tail after `ERR`
-- `a`: Apply last verified `.patch` (`git apply --recount --ignore-whitespace`) and run optional `Verify Cmd`
-- `z` / `f`: Toggle `HUD-ZOOM` expanded console / toggle console focus
+- `a`: Apply last verified `.patch + check` (`git apply --recount --ignore-whitespace` and run optional `Verify Cmd`)
+- `z` / `f`: Toggle `z zoom` ↔ `z unzoom` (`HUD-ZOOM` expanded console; auto-collapses `NAVIGATION` below `120` cols when console is focused) / toggle console focus
 - `PgUp` / `PgDn`: Scroll console from anywhere
-- `r` / `x` / `c` / `q`: Run / Cancel (`SIGTERM`) / Clear console / Quit
+- `r` / `c` / `x` / `q`: `r run` / `c cancel` while running (`c` clears console when idle) / `x stop` (`SIGTERM`) / `q quit`
 
 ### Live Console (Vim Navigation)
 - `j` / `k` / arrows, `g` / `gg`, `G`: Scroll line-by-line, jump to top, jump to bottom
 - `v` / `V`: Toggle character-wise or line-wise visual selection
-- `y`: Yank visual selection or current line (stripping `> ` prefixes) to system clipboard (`wl-copy` / `xclip` / `xsel` / `pbcopy`)
+- `y`: Yank unwrapped logical visual selection or current line (stripping `> ` prefixes and synthetic wrap breaks) to system clipboard (`wl-copy` / `xclip` / `xsel` / `pbcopy`)
 - `e`: Compose a follow-up reply in `$EDITOR` on the LLM tab (or open last saved output / console scratch buffer in `$EDITOR` on other tabs)
-- `O` *(Shift+O)*: Open last saved text output file (or live console scratch buffer) directly in `$EDITOR` (`nvim`)
-- `r` / `C`: Send reply / load anchored continuation directly from the console
-- `Esc` *(or `i`)*: Exit visual mode / return from console
+- `t` / `O` *(Shift+O)*: `t transcript (TUI)` (view session transcript in TUI console) / `O open .md (nvim)` (open saved output file or logical console scratch buffer in `$EDITOR`)
+- `r` / `C`: `r send` (send reply) / load anchored continuation directly from the console
+- `c` / `x`: `c cancel` / `x stop` while a job is running (`c` clears console when idle)
+- `z` / `Esc` *(or `i`)*: Toggle `z zoom` ↔ `z unzoom` / exit visual mode or return from console
 
 ## LLM Audit & Unified-Diff Workbench
 
@@ -86,8 +88,8 @@ python3 -m unittest discover -s tests -v
 4. **Optional `Verify Cmd`**: Auto-inferred from attached files (or set manually, e.g., `node --check <file>`, `python3 -m py_compile`, `npm run check`) to run automatically after patch application.
 5. **Run (`[r]`) → Auto-Extract & Verify → Apply (`[a]`)**:
    - On completion in `audit-diff` or `refactor-diff`, `4ndr0burst` extracts the fenced `diff` block into a sibling `.patch` file and dry-runs `git apply --check --recount --ignore-whitespace` (`--recount` fixes LLM hunk line-count drift automatically, with fail-closed hunk re-anchoring and a `.raw.patch` backup if line numbers drifted).
-   - When the HUD shows **`PATCH OK [a]=apply`**, press **`[a]`** to apply the patch in the target repo and trigger `Verify Cmd`.
-6. **Warm/Cold Container Status**: The header bar polls `modal container list` asynchronously every 30s and displays `● HOT(N)` while a container is active or `○ COLD` once scaled to zero.
+   - When the HUD shows **`PATCH OK [a] apply`**, press **`[a]`** to apply the `.patch + check` in the target repo and trigger `Verify Cmd`.
+6. **Unified Warm/Cold Container Status & Live Telemetry**: The header bar polls `modal container list` asynchronously every 30s and unifies it with the active worker stage — showing `● HOT(N)` when containers are polled, `● WARM` during active worker stages (`STAGE: MODEL READY`, `PREFILLING`, `STREAMING`, etc., never `○ COLD` alongside a ready worker), `◌ BOOTING` while booting/downloading, and `○ COLD` once scaled to zero. The lower left sidebar (`// ACTIVE STATE`) tracks session, turn count, mode, quant, context, draft size, live `TOK:`, `EST:`, and active `AUTO:` bumps alongside `// LLM ACTIONS`.
 
 ## Tuning & Troubleshooting: Qwen4 Large Files & Continuations
 

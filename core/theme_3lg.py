@@ -70,10 +70,11 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         # Root & flush metal panels
         "": f"bg:{t['metal900']} {t['textPrimary']}",
         "panel": f"bg:{t['metal850']} {t['textSecondary']}",
-        # Thin chamfered hairline borders (cold inactiveGroove when inactive)
+        # Thin chamfered hairline borders (cold inactiveGroove unfocused; dark teal inner-wall bounce when focused)
         "frame.border": f"bg:{t['metal900']} {t['inactiveGroove']}",
+        "frame.border.active": f"bg:{t['metal900']} {t['accentEmitterShadow']}",
         "frame.label": f"bg:{t['metal900']} {t['textDisabled']}",
-        "frame.label.active": f"bg:{t['metal900']} {t['metal300']} bold",
+        "frame.label.active": f"bg:{t['metal900']} {t['metal100']} bold",
         # Header rail (flat-etched on recessed metal950 channel)
         "header": f"bg:{t['metal950']} {t['textSecondary']}",
         "header.glyph": f"bg:{t['metal950']} {t['accentEmitter']} bold",
@@ -88,6 +89,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "tab.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "tab.filament": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "tab.cold-edge": f"bg:{t['metal900']} {t['metal700']}",
+        "sidebar.header": f"bg:{t['metal900']} {t['textSecondary']} bold",
         # Model & parameter rows (flat charcoal inactive; deep carved metal950 groove + #15FFFF on active ONLY)
         "item.inactive": f"bg:{t['metal900']} {t['textDisabled']}",
         "item.selected": f"bg:{t['metal950']} {t['metal100']} bold",
@@ -102,10 +104,12 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         "preset.desc.rail": f"bg:{t['metal900']} {t['accentEmitterShadow']}",
         "preset.desc": f"bg:{t['metal900']} {t['metal300']} italic",
         "param.desc": f"bg:{t['metal900']} {t['metal300']} italic",
-        # Flat-etched, debossed badges & command preview (zero raised pill backgrounds)
+        # Flat-etched, debossed badges, keycaps & command preview (zero raised pill backgrounds)
+        "keycap": f"bg:{t['metal950']} {t['metal300']} bold",
         "badge.cold": f"bg:{t['metal900']} {t['textDisabled']}",
         "badge.edge": f"bg:{t['metal900']} {t['metal700']}",
         "badge.ok": f"bg:{t['metal900']} {t['success']}",
+        "badge.warm": f"bg:{t['metal950']} {t['success']} bold",
         "badge.warn": f"bg:{t['metal900']} {t['warning']}",
         "badge.err": f"bg:{t['metal900']} {t['danger']} bold",
         "badge.active": f"bg:{t['metal950']} {t['accentEmitter']} bold",
@@ -113,6 +117,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         # Recessed console output (#15FFFF strictly for live model output; neutral text for generic stream)
         "console": f"bg:{t['metal950']} {t['textPrimary']}",
         "console.model": f"bg:{t['metal950']} {t['accentEmitter']}",
+        "console.gutter": f"bg:{t['metal950']} {t['accentEmitterShadow']}",
         "console.stream": f"bg:{t['metal950']} {t['metal100']}",
         "console.ok": f"bg:{t['metal950']} {t['success']}",
         "console.warn": f"bg:{t['metal950']} {t['warning']}",
@@ -122,7 +127,7 @@ def build_prompt_toolkit_style_dict() -> dict[str, str]:
         # Flat-etched footer / keybind bar (debossed flush on metal950, zero raised boxes)
         "footer": f"bg:{t['metal950']} {t['textDisabled']}",
         "footer.sep": f"bg:{t['metal950']} {t['metal700']}",
-        "footer.key": f"bg:{t['metal950']} {t['textSecondary']} bold",
+        "footer.key": f"bg:{t['metal950']} {t['metal300']} bold",
         "footer.key.primary": f"bg:{t['metal950']} {t['accentEmitter']} bold",
         "footer.key.run": f"bg:{t['metal950']} {t['success']} bold",
         "footer.key.danger": f"bg:{t['metal950']} {t['danger']} bold",

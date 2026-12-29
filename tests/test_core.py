@@ -26,10 +26,14 @@ from unittest import mock
 
 from core.catalog import (
     GPU_HOURLY_USD,
+    MODAL_BASELINE_OVERHEAD_HR,
+    MODAL_CPU_USD_PER_CORE_HR,
+    MODAL_MEM_USD_PER_GIB_HR,
     ParamSpec,
     RunnerEntry,
     build_command,
     check_preconditions,
+    container_hourly_usd,
     initial_state_for_entry,
     load_catalog,
 )
@@ -67,27 +71,50 @@ from core.llm_workbench import (
     verify_and_save_patch,
 )
 from core.runner import (
+    ASSISTANT_STREAM_PREFIX,
     AsyncProcessRunner,
+    StreamLine,
     build_clean_env,
     extract_cost_usd,
+    parse_stream_line,
     strip_ansi,
 )
 from core.theme_3lg import (
     BRAND_GLYPH,
     SPEC_VERSION,
     TOKENS,
+    WORDMARK,
     build_fzf_color_arg,
     build_prompt_toolkit_style_dict,
 )
 from tui.app import (
+    APP_VERSION,
+    AUTO_COLLAPSE_COLS,
     active_nav_category,
+    build_active_state_tokens,
+    build_console_footer_tokens,
+    build_hud_strip_tokens,
+    build_llm_actions_tokens,
     build_workbench_footer_tokens,
     classify_console_line,
     detect_stage,
+    estimate_live_cost_usd,
+    extract_logical_yank_text,
     extract_saved_artifact,
+    format_abbreviated_exec_line,
     format_saved_path,
+    format_stopwatch_phases,
+    normalize_console_tag,
+    record_exec_debug_log,
+    resolve_frame_styles,
+    resolve_warm_status,
+    scrollbar_arrow_visibility,
+    should_show_navigation,
+    truncate_with_ellipsis,
+    unwrap_selected_display_text,
     validate_entry_dispatch_inputs,
     validate_numeric_param,
+    wrap_console_line,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1801,6 +1828,946 @@ class TestModalWorkers(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                     kd.main(output_dir=td, **kw)
                 self.assertEqual(cm.exception.code, 2, f"expected exit 2 for {kw}")
+
+
+class TestLane1TelemetryAndWorkers(unittest.TestCase):
+    def test_l4_base_rate_container_overhead_and_lowest_cost_baselines(self) -> None:
+        # 1. L4 base rate updated $0.80 -> $0.74/hr ($0.000206/s)
+        self.assertAlmostEqual(GPU_HOURLY_USD["L4"], 0.74, places=6)
+        self.assertAlmostEqual(GPU_HOURLY_USD["L4"] / 3600.0, 0.0002055556, places=6)
+
+        # 2. container_hourly_usd with explicit CPU/RAM vs baseline fallback vs LOCAL
+        gpu_hr, total_hr = container_hourly_usd("L4", cpu=4.0, memory_mib=32768)
+        expected_overhead = 4.0 * MODAL_CPU_USD_PER_CORE_HR + 32.0 * MODAL_MEM_USD_PER_GIB_HR
+        self.assertAlmostEqual(gpu_hr, 0.74, places=6)
+        self.assertAlmostEqual(total_hr, 0.74 + expected_overhead, places=6)
+        self.assertAlmostEqual(total_hr, 1.184384, places=5)
+
+        gpu_base, total_base = container_hourly_usd("L4")
+        self.assertAlmostEqual(gpu_base, 0.74, places=6)
+        self.assertAlmostEqual(total_base, 0.74 + MODAL_BASELINE_OVERHEAD_HR, places=6)
+
+        self.assertEqual(container_hourly_usd("LOCAL"), (0.0, 0.0))
+        self.assertEqual(container_hourly_usd(""), (0.0, 0.0))
+        fuzzy_gpu, fuzzy_tot = container_hourly_usd("NVIDIA L4", cpu=4.0, memory_mib=32768)
+        self.assertAlmostEqual(fuzzy_gpu, 0.74, places=6)
+        self.assertAlmostEqual(fuzzy_tot, total_hr, places=6)
+
+        # 3. Catalog lowest-cost baselines preserved across all tabs
+        tabs = {t.tab_id: t for t in load_catalog(ROOT / "tabs")}
+        qwen = tabs["llm"].entries[0]
+        firered = tabs["image-edit"].entries[0]
+        kand = tabs["upscale"].entries[0]
+
+        self.assertEqual(qwen.default_gpu, "L4")
+        self.assertEqual(qwen.scaledown_s, 20)
+        self.assertAlmostEqual(qwen.cpu, 4.0, places=6)
+        self.assertEqual(qwen.memory_mib, 32768)
+        qwen_gpu_param = next(p for p in qwen.params if p.name == "gpu")
+        self.assertIn("$0.74/hr", qwen_gpu_param.help_text)
+        self.assertNotIn("$0.80", qwen_gpu_param.help_text)
+
+        self.assertEqual(firered.default_gpu, "L40S")
+        self.assertEqual(firered.scaledown_s, 20)
+        self.assertNotIn("L4", firered.gpu_choices)
+
+        self.assertEqual(kand.default_gpu, "L4")
+        self.assertEqual(kand.scaledown_s, 20)
+        kand_gpu_param = next(p for p in kand.params if p.name == "gpu")
+        self.assertIn("$0.74/hr", kand_gpu_param.help_text)
+        self.assertNotIn("$0.80", kand_gpu_param.help_text)
+
+        # 4. Worker decorators and GPU rate helpers across all 3 Modal workers
+        modal_stub = _make_mock_modal_module()
+        q4 = _load_modal_script("test_l1_q4", "tabs/llm/modal_qwen4.py", modal_stub)
+        self.assertEqual(q4.L4_BASE_HOURLY_USD, 0.74)
+        self.assertEqual(q4.WORKER_CPU, 4.0)
+        self.assertEqual(q4.WORKER_MEMORY_MIB, 32768)
+        self.assertEqual(q4.app.last_cls_kwargs["scaledown_window"], 20)
+        self.assertEqual(q4.app.last_cls_kwargs["max_containers"], 1)
+        self.assertEqual(q4.app.last_cls_kwargs["cpu"], 4.0)
+        self.assertEqual(q4.app.last_cls_kwargs["memory"], 32768)
+        self.assertAlmostEqual(q4._gpu_base_hourly("NVIDIA L4"), 0.74, places=6)
+        self.assertAlmostEqual(q4._container_overhead_hourly(4.0, 32768), expected_overhead, places=5)
+        self.assertAlmostEqual(q4._gpu_rate_per_sec("NVIDIA L4"), total_hr / 3600.0, places=7)
+
+        fr = _load_modal_script("test_l1_fr", "tabs/image-edit/modal_firered_edit.py", modal_stub)
+        self.assertEqual(fr.app.last_cls_kwargs["scaledown_window"], 20)
+        self.assertEqual(fr.app.last_cls_kwargs["max_containers"], 1)
+        self.assertAlmostEqual(fr._gpu_rate_per_sec("NVIDIA L4"), (0.74 + 0.07) / 3600.0, places=7)
+
+        kd = _load_modal_script("test_l1_kd", "tabs/upscale/modal_kandinsky_imagesr.py", modal_stub)
+        self.assertEqual(kd.app.last_cls_kwargs["scaledown_window"], 20)
+        self.assertEqual(kd.app.last_cls_kwargs["max_containers"], 1)
+        self.assertAlmostEqual(kd._gpu_rate_per_sec("NVIDIA L4"), (0.74 + 0.07) / 3600.0, places=7)
+
+    def test_structured_assistant_stream_tagging_and_role_aware_cost_parsing(self) -> None:
+        self.assertEqual(ASSISTANT_STREAM_PREFIX, "\x1e")
+
+        # parse_stream_line strips ANSI + leading RS sentinel
+        ev_asst = parse_stream_line(f"\x1b[36m{ASSISTANT_STREAM_PREFIX}> quoted diff line\x1b[0m\r\n")
+        self.assertEqual(ev_asst, StreamLine(text="> quoted diff line", is_assistant=True))
+
+        ev_sys = parse_stream_line("\x1b[32m> est cost $0.0025\x1b[0m\n")
+        self.assertEqual(ev_sys, StreamLine(text="> est cost $0.0025", is_assistant=False))
+
+        # Role-aware extract_cost_usd
+        self.assertIsNone(extract_cost_usd("est cost $0.0042", is_assistant=True))
+        self.assertAlmostEqual(extract_cost_usd("> est cost $0.0042", is_assistant=False) or 0.0, 0.0042, places=6)
+        self.assertIsNone(extract_cost_usd("> plain quote $9.99", is_assistant=False))
+        self.assertIsNone(extract_cost_usd(f"{ASSISTANT_STREAM_PREFIX}est cost $0.0042", is_assistant=None))
+        self.assertIsNone(extract_cost_usd("> est cost $0.0042", is_assistant=None))
+
+        # AsyncProcessRunner streams both on_event (StreamLine) and backward-compatible on_line (str)
+        runner = AsyncProcessRunner()
+        events: list[StreamLine] = []
+        plain_lines: list[str] = []
+        script = (
+            "print('\\x1e> est cost $99.99'); "
+            "print('> quoted non-assistant'); "
+            "print('Finished: 1 saved | inference compute: ~$0.0018')"
+        )
+
+        async def _go() -> Any:
+            return await runner.run(
+                [sys.executable, "-c", script],
+                on_event=events.append,
+                on_line=plain_lines.append,
+                timeout_s=10.0,
+            )
+
+        res = asyncio.run(_go())
+        self.assertEqual(res.returncode, 0)
+        self.assertAlmostEqual(res.last_cost_usd or 0.0, 0.0018, places=6)
+        self.assertEqual(
+            events,
+            [
+                StreamLine(text="> est cost $99.99", is_assistant=True),
+                StreamLine(text="> quoted non-assistant", is_assistant=False),
+                StreamLine(text="Finished: 1 saved | inference compute: ~$0.0018", is_assistant=False),
+            ],
+        )
+        self.assertEqual(plain_lines, [ev.text for ev in events])
+
+    def test_qwen4_target_before_spawn_streaming_on_first_token_prefill_heartbeat_and_pluralization(self) -> None:
+        modal_stub = _make_mock_modal_module()
+        q4 = _load_modal_script("test_l1_q4_flow", "tabs/llm/modal_qwen4.py", modal_stub)
+        self.assertEqual(q4.ASSISTANT_STREAM_PREFIX, "\x1e")
+
+        # 1. Word-boundary slug snapping (no mid-word truncation like 'peepl')
+        slug = q4._slug_from_prompt("Explain why thoughtful people build resilient terminal tools", max_len=32)
+        self.assertLessEqual(len(slug), 32)
+        self.assertFalse(slug.endswith(("peop", "peepl", "bui")))
+        self.assertEqual(slug, "Explain_why_thoughtful_people")
+        self.assertEqual(q4._sanitize_stem("supercalifragilisticexpialidocious", max_len=10), "supercalif")
+        self.assertEqual(q4._sanitize_stem("   !!!   "), "prompt")
+
+        # 2. Uppercase [WORKER] tags across all 3 worker scripts (no legacy lowercase '[worker]')
+        for rel in (
+            "tabs/llm/modal_qwen4.py",
+            "tabs/image-edit/modal_firered_edit.py",
+            "tabs/upscale/modal_kandinsky_imagesr.py",
+        ):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("[worker]", src, f"legacy lowercase [worker] found in {rel}")
+            self.assertIn("[WORKER]", src, f"expected uppercase [WORKER] in {rel}")
+
+        # 3. Prefill heartbeat (>PREFILL_HEARTBEAT_S) stops once first token arrives + container rate summary
+        worker = q4.Qwen4Worker()
+        worker.base_url = "http://127.0.0.1:8089"
+        worker.gpu_name = "NVIDIA L4"
+        worker.quant = "3bit"
+        sse_chunks = [
+            b"data: " + json.dumps({"choices": [{"delta": {"content": "hello"}}], "usage": {"completion_tokens": 5}}).encode() + b"\n",
+            b"data: [DONE]\n",
+        ]
+
+        class _DelayedResp:
+            def __enter__(self) -> Any:
+                def _iter() -> Any:
+                    time.sleep(0.08)
+                    yield from sse_chunks
+
+                return _iter()
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        sq = cast_any(modal_stub).Queue()
+        hb_out = io.StringIO()
+        with (
+            mock.patch.object(q4, "PREFILL_HEARTBEAT_S", 0.025),
+            mock.patch.object(q4.urllib.request, "urlopen", return_value=_DelayedResp()),
+            contextlib.redirect_stdout(hb_out),
+        ):
+            summary, cost = worker.stream_chat([{"role": "user", "content": "hi"}], sq, reasoning="off")
+
+        self.assertIn("[WORKER] Prefilling prompt...", hb_out.getvalue())
+        self.assertIn("$0.74/hr GPU", summary)
+        self.assertIn("$1.18/hr container", summary)
+        self.assertIn("total (~$", summary)
+        self.assertGreater(cost, 0.0)
+
+        # 4. Target printed BEFORE worker.stream_chat.spawn, Streaming... ONLY on first tok, \x1e> prefix, pluralization
+        with tempfile.TemporaryDirectory() as td:
+            out_buf = io.StringIO()
+            spawn_snapshots: list[str] = []
+
+            class _FakeCall:
+                def get(self, timeout: float | None = None) -> tuple[str, float]:
+                    _ = timeout
+                    return ("3bit | 4 tok | 0.5s | est ~$0.0002 total", 0.0002)
+
+            class _FakeStreamMethod:
+                def spawn(self, messages: Any, **kwargs: Any) -> _FakeCall:
+                    _ = messages
+                    spawn_snapshots.append(out_buf.getvalue())
+                    q_obj = kwargs["stream_q"]
+                    q_obj.put(("tok", "Line one\n> quoted line", 0.0))
+                    q_obj.put(("__DONE__", "3bit | 4 tok | 0.5s | est ~$0.0002 total", 0.0002))
+                    return _FakeCall()
+
+            class _FakeWorkerCls:
+                def __init__(self, **_kwargs: Any) -> None:
+                    self.stream_chat = _FakeStreamMethod()
+
+            with (
+                mock.patch.object(q4, "Qwen4Worker", _FakeWorkerCls),
+                contextlib.redirect_stdout(out_buf),
+            ):
+                q4.main(prompt="Hello world", output_dir=td)
+
+            full_out = out_buf.getvalue()
+            self.assertEqual(len(spawn_snapshots), 1)
+            # Target printed BEFORE spawn; Streaming... NOT printed before spawn
+            self.assertIn("[1/1] Target → Hello_world_qwen4_3bit_001.md", spawn_snapshots[0])
+            self.assertNotIn("Streaming...", spawn_snapshots[0])
+            # Single prompt pluralization + Streaming... after first token + RS prefix on assistant lines
+            self.assertIn("Job: 1 prompt |", full_out)
+            self.assertIn("[1/1] Streaming...", full_out)
+            self.assertIn(f"{ASSISTANT_STREAM_PREFIX}> Line one", full_out)
+            self.assertIn(f"{ASSISTANT_STREAM_PREFIX}> > quoted line", full_out)
+            self.assertLess(full_out.index("Target →"), full_out.index("Streaming..."))
+            self.assertLess(full_out.index("Streaming..."), full_out.index(f"{ASSISTANT_STREAM_PREFIX}> Line one"))
+
+            # Multi-prompt manifest uses plural "2 prompts"
+            manifest_path = Path(td) / "batch.txt"
+            manifest_path.write_text("First prompt\n---\nSecond prompt\n", encoding="utf-8")
+            out_buf2 = io.StringIO()
+            with (
+                mock.patch.object(q4, "Qwen4Worker", _FakeWorkerCls),
+                contextlib.redirect_stdout(out_buf2),
+            ):
+                q4.main(manifest=str(manifest_path), output_dir=td)
+            self.assertIn("Job: 2 prompts |", out_buf2.getvalue())
+
+
+class TestLane2HUDFocusAndState(unittest.TestCase):
+    def test_resolve_warm_status_never_cold_alongside_active_worker_stages(self) -> None:
+        active_stages = (
+            "LOADING MODEL",
+            "MODEL READY",
+            "PREFILLING",
+            "STREAMING",
+            "EDITING",
+            "UPSCALING",
+            "SAVED",
+            "FINISHING",
+        )
+        for stg in active_stages:
+            is_warm, lbl = resolve_warm_status(0, [], is_running=True, op_stage=stg)
+            self.assertTrue(is_warm, f"expected warm for {stg}")
+            self.assertEqual(lbl, "● WARM")
+            self.assertNotIn("COLD", lbl)
+
+        self.assertEqual(
+            resolve_warm_status(1, ["qwen4-35b-a3b-cloudroom"], is_running=False, op_stage="IDLE"),
+            (True, "● HOT(1)"),
+        )
+        self.assertEqual(
+            resolve_warm_status(0, [], is_running=True, op_stage="BOOTING WORKER"),
+            (False, "◌ BOOTING"),
+        )
+        self.assertEqual(
+            resolve_warm_status(0, [], is_running=False, op_stage="IDLE"),
+            (False, "○ COLD"),
+        )
+        self.assertEqual(
+            resolve_warm_status(None, [], is_running=False, op_stage="IDLE"),
+            (False, ""),
+        )
+
+    def test_split_stopwatch_phases_live_cost_and_active_state_sidebar(self) -> None:
+        self.assertEqual(format_stopwatch_phases(job_started_at=None), "IDLE")
+        self.assertEqual(
+            format_stopwatch_phases(job_started_at=100.0, now=112.4, is_running=True),
+            "BOOT 12.4s",
+        )
+        self.assertEqual(
+            format_stopwatch_phases(
+                job_started_at=100.0,
+                model_ready_at=112.4,
+                now=115.8,
+                is_running=True,
+                op_stage="PREFILLING",
+            ),
+            "BOOT 12.4s · PREFILL 03.4s",
+        )
+        self.assertEqual(
+            format_stopwatch_phases(
+                job_started_at=100.0,
+                model_ready_at=112.4,
+                first_token_at=115.8,
+                job_ended_at=120.0,
+                is_running=False,
+            ),
+            "BOOT 12.4s · GEN 04.2s",
+        )
+
+        # estimate_live_cost_usd
+        self.assertIsNone(estimate_live_cost_usd(10.0, 1.18, is_running=True, is_local=True))
+        self.assertAlmostEqual(
+            estimate_live_cost_usd(36.0, 1.18, is_running=True) or 0.0,
+            0.0118,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            estimate_live_cost_usd(36.0, 1.18, final_cost_usd=0.0042, is_running=False) or 0.0,
+            0.0042,
+            places=6,
+        )
+
+        # // ACTIVE STATE sidebar tokens (LLM + non-LLM)
+        llm_state = {
+            "chat_mode": "chat",
+            "session_file": "/home/u/qwen4/sessions/session_003.json",
+            "quant": "4bit",
+            "ctx_size": 131072,
+            "temperature": 0.2,
+            "reasoning": "on",
+            "context_files": "a.py, b.py",
+            "prompt": "Audit this diff carefully",
+        }
+        toks = build_active_state_tokens(
+            "llm",
+            llm_state,
+            session_turns=4,
+            tok_summary="~12.3K+8K/128K",
+            est_usd=0.0034,
+            auto_bumps=["AUTO: 128K", "AUTO: L40S"],
+        )
+        self.assertIn(("class:sidebar.header", "\n // ACTIVE STATE\n"), toks)
+        rendered = "".join(t for _, t in toks)
+        for expected in (
+            "session_003.json",
+            "turn 4",
+            "CHAT",
+            "quant 4bit",
+            "ctx 128K",
+            "temp 0.2",
+            "reason on",
+            "files 2",
+            "draft 25c",
+            "TOK: ~12.3K+8K/128K",
+            "EST: $0.0034",
+            "AUTO: 128K · AUTO: L40S",
+        ):
+            self.assertIn(expected, rendered)
+
+        img_toks = build_active_state_tokens(
+            "image-edit",
+            {"input_path": "/tmp/photo.png", "steps": 4, "style": "anything2real"},
+            est_usd=0.0022,
+            gpu_label="L40S",
+        )
+        img_txt = "".join(t for _, t in img_toks)
+        self.assertIn("gpu L40S", img_txt)
+        self.assertIn("input photo.png", img_txt)
+        self.assertIn("steps 4", img_txt)
+        self.assertIn("EST: $0.0022", img_txt)
+
+    def test_focus_borders_app_version_single_stage_running_cancel_and_structured_roles(self) -> None:
+        # 1. Focused vs unfocused border & label contrast without cyan border bloat
+        self.assertEqual(resolve_frame_styles(True), ("class:frame.border.active", "class:frame.label.active"))
+        self.assertEqual(resolve_frame_styles(False), ("class:frame.border", "class:frame.label"))
+        style = build_prompt_toolkit_style_dict()
+        self.assertNotEqual(style["frame.border"], style["frame.border.active"])
+        self.assertNotEqual(style["frame.label"], style["frame.label.active"])
+        self.assertNotIn("#15FFFF", style["frame.border"])
+        self.assertNotIn("#15FFFF", style["frame.border.active"])
+        self.assertIn(TOKENS["metal950"], style["badge.warm"])
+        self.assertIn(TOKENS["success"], style["badge.warm"])
+
+        # 2. APP_VERSION & 4NDR0BURST header title (3LECTRIC6LASS moved off title) + single STAGE:
+        self.assertRegex(APP_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(WORDMARK, "4NDR0BURST")
+        app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
+        self.assertIn('f"{WORDMARK} v{APP_VERSION}"', app_src)
+        self.assertNotIn("3LECTRIC6LASS", app_src.split("def render_header", 1)[1].split("def render_hud_strip", 1)[0])
+        self.assertIn('[REPLY] Sent ({len(dispatched_prompt)}c)', app_src)
+
+        # 3. Active-run cancel footer (both workbench and console footers surface c cancel / x stop)
+        wb_run_toks = build_workbench_footer_tokens("llm", True, is_running=True)
+        wb_run_txt = "".join(t for _, t in wb_run_toks)
+        self.assertIn("c cancel", wb_run_txt)
+        self.assertIn("x stop", wb_run_txt)
+        self.assertIn(("class:footer.key.danger", "c"), wb_run_toks)
+
+        con_run_toks = build_console_footer_tokens("llm", is_running=True)
+        con_run_txt = "".join(t for _, t in con_run_toks)
+        self.assertIn("c cancel", con_run_txt)
+        self.assertIn("x stop", con_run_txt)
+        self.assertIn(("class:footer.key.danger", "c"), con_run_toks)
+
+        # 4. Structured assistant roles in classify_console_line & detect_stage
+        self.assertEqual(classify_console_line("[ERROR] inside model text", is_assistant=True), "class:console.model")
+        self.assertEqual(classify_console_line("> quoted diff line", is_assistant=False), "class:console.stream")
+        self.assertEqual(classify_console_line("> legacy model line", is_assistant=None), "class:console.model")
+        self.assertEqual(classify_console_line("[WORKER] Starting llama-server...", is_assistant=False), "class:console.dim")
+
+        self.assertEqual(detect_stage("[WORKER] Starting llama-server on NVIDIA L4...", "BOOTING WORKER"), "LOADING MODEL")
+        self.assertEqual(detect_stage("[WORKER] llama-server ready.", "LOADING MODEL"), "MODEL READY")
+        self.assertEqual(detect_stage("[WORKER] Prefilling prompt... (3.1s elapsed)", "MODEL READY"), "PREFILLING")
+        self.assertEqual(detect_stage("[1/1] Streaming...", "PREFILLING"), "STREAMING")
+        self.assertEqual(detect_stage("plain token", "PREFILLING", is_assistant=True), "STREAMING")
+        self.assertEqual(detect_stage("> non-assistant quote", "MODEL READY", is_assistant=False), "MODEL READY")
+
+
+class TestLane3LayoutWrappingAndCopy(unittest.TestCase):
+    def test_hud_strip_dedup_ellipsis_and_responsive_autocollapse(self) -> None:
+        # 1. Sub-header removes duplicate right-aligned keybinds & duplicate STAGE:, uses explicit ellipsis
+        long_prompt = "Audit this entire repository for race conditions and memory leaks across workers"
+        hud_toks = build_hud_strip_tokens(
+            "Qwen4-35B-A3B Cloudroom",
+            "llm",
+            {"chat_mode": "chat", "prompt": long_prompt},
+            cols=100,
+            tok_summary="~1.2K+8K/64K",
+            est_usd=0.0011,
+            has_verified_patch=True,
+            saved_path="/home/u/qwen4/outputs/audit_qwen4_3bit_001.md",
+        )
+        hud_txt = "".join(t for _, t in hud_toks)
+        self.assertIn("CHAT", hud_txt)
+        self.assertIn("TOK: ~1.2K+8K/64K", hud_txt)
+        self.assertIn(f"DRAFT: {len(long_prompt)}c", hud_txt)
+        self.assertIn("EST: $0.0011", hud_txt)
+        self.assertIn("PATCH OK [a] apply", hud_txt)
+        self.assertNotIn("STAGE:", hud_txt)
+        self.assertNotIn("[O]", hud_txt)
+        self.assertNotIn("[z]", hud_txt)
+        self.assertNotIn("open .md", hud_txt)
+
+        # Wide HUD includes clipped prompt with explicit '…'
+        hud_wide = "".join(
+            t
+            for _, t in build_hud_strip_tokens(
+                "Qwen4",
+                "llm",
+                {"chat_mode": "chat", "prompt": long_prompt},
+                cols=160,
+            )
+        )
+        self.assertIn("prompt:", hud_wide)
+        self.assertIn("…", hud_wide)
+
+        # 2. truncate_with_ellipsis across edge widths
+        self.assertEqual(truncate_with_ellipsis("", 10), "")
+        self.assertEqual(truncate_with_ellipsis("short", 10), "short")
+        self.assertEqual(truncate_with_ellipsis("line1\nline2", 10), "line1…")
+        self.assertEqual(truncate_with_ellipsis("abcdefghij", 5), "abcd…")
+        self.assertEqual(truncate_with_ellipsis("abcdefghij", 1), "…")
+        self.assertEqual(truncate_with_ellipsis("abcdefghij", 0), "")
+
+        # 3. Responsive <120 cols auto-collapse & z zoom <-> z unzoom footer flip
+        self.assertEqual(AUTO_COLLAPSE_COLS, 120)
+        self.assertFalse(should_show_navigation(119, console_focused=True, console_expanded=False))
+        self.assertTrue(should_show_navigation(119, console_focused=False, console_expanded=False))
+        self.assertFalse(should_show_navigation(119, console_focused=False, console_expanded=True))
+        self.assertTrue(should_show_navigation(120, console_focused=True, console_expanded=True))
+
+        wb_unzoomed = "".join(t for _, t in build_workbench_footer_tokens("llm", True, is_zoomed=False))
+        wb_zoomed = "".join(t for _, t in build_workbench_footer_tokens("llm", True, is_zoomed=True))
+        self.assertIn("z zoom", wb_unzoomed)
+        self.assertIn("z unzoom", wb_zoomed)
+
+        con_unzoomed = "".join(t for _, t in build_console_footer_tokens("llm", is_zoomed=False))
+        con_zoomed = "".join(t for _, t in build_console_footer_tokens("llm", is_zoomed=True))
+        self.assertIn("z zoom", con_unzoomed)
+        self.assertIn("z unzoom", con_zoomed)
+
+    def test_word_boundary_wrap_hanging_gutter_url_safety_and_logical_yank(self) -> None:
+        # 1. Assistant line wraps at word boundaries with hanging '> ' continuation gutter
+        asst_line = "> - First bullet with several distinct words that should wrap cleanly at spaces"
+        wrapped = wrap_console_line(asst_line, 34, is_assistant=True)
+        self.assertGreater(len(wrapped), 1)
+        self.assertFalse(wrapped[0][1])
+        self.assertTrue(all(is_cont for _, is_cont in wrapped[1:]))
+        self.assertTrue(all(seg.startswith("> ") for seg, _ in wrapped))
+        # Bullet hanging indent on continuation lines (">   ...")
+        self.assertTrue(all(seg.startswith(">   ") for seg, _ in wrapped[1:]))
+        # No word split mid-word ("several", "distinct", "cleanly" stay intact)
+        joined_words = " ".join(seg.removeprefix("> ").strip() for seg, _ in wrapped)
+        self.assertEqual(joined_words, asst_line.removeprefix("> "))
+
+        # 2. Copy-safe URLs stay intact on a single display row even when exceeding width
+        long_url = "https://modal.com/apps/4ndr0666/main/deployed/qwen4-35b-a3b-cloudroom?run=ap-1234567890"
+        url_wrapped = wrap_console_line(f"View run at {long_url} now", 36, is_assistant=False)
+        self.assertTrue(any(long_url in seg for seg, _ in url_wrapped), f"URL split across rows: {url_wrapped}")
+
+        # 3. Logical line yank (y) recovers full unwrapped line from any display row
+        logical: list[tuple[str, bool | None]] = [
+            (asst_line, True),
+            ("plain second line", False),
+        ]
+        disp_meta: list[tuple[int, bool | None, bool]] = []
+        disp_rows: list[str] = []
+        for lidx, (raw_ln, role) in enumerate(logical):
+            for seg, is_cont in wrap_console_line(raw_ln, 34, is_assistant=role):
+                disp_rows.append(seg)
+                disp_meta.append((lidx, role, is_cont))
+        disp_to_log = [m[0] for m in disp_meta]
+
+        # Yanking a continuation row returns the entire unwrapped logical line once without '> '
+        yanked_single = extract_logical_yank_text(logical, disp_to_log, start_row=1, end_row=1)
+        self.assertEqual(yanked_single, asst_line.removeprefix("> "))
+
+        # Yanking across all rows deduplicates wrapped rows of logical line 0
+        yanked_all = extract_logical_yank_text(logical, disp_to_log, start_row=0, end_row=len(disp_rows) - 1)
+        self.assertEqual(yanked_all, f"{asst_line.removeprefix('> ')}\nplain second line")
+
+        # Character-wise visual selection across synthetic wrap joins cleanly back to one logical line
+        raw_sel = "\n".join(disp_rows[:2])
+        unwrapped = unwrap_selected_display_text(raw_sel, disp_meta, start_row=0)
+        self.assertNotIn("\n", unwrapped)
+        self.assertNotIn("> ", unwrapped)
+
+    def test_abbreviated_exec_line_debug_log_copy_hygiene_and_scrollbar_visibility(self) -> None:
+        # 1. Abbreviated echoed '$ modal run' omits transport paths & shortens script/session basenames
+        argv = [
+            "modal",
+            "run",
+            "/home/antigravity/4ndr0666/4ndr0burst/tabs/llm/modal_qwen4.py",
+            "--quant",
+            "3bit",
+            "--prompt-file",
+            "/home/u/.local/state/4ndr0burst/transport/qwen4_prompt_123.txt",
+            "--system-file",
+            "/home/u/.local/state/4ndr0burst/transport/qwen4_system_123.txt",
+            "--session-file",
+            "/home/u/qwen4/sessions/session_007.json",
+            "--output-dir",
+            "/home/u/qwen4/outputs",
+            "--ctx-size",
+            "65536",
+        ]
+        abbr = format_abbreviated_exec_line(argv, {"MODAL_GPU": "L4"})
+        self.assertTrue(abbr.startswith("$ MODAL_GPU=L4 modal run modal_qwen4.py"))
+        self.assertIn("--session-file session_007.json", abbr)
+        self.assertIn("--quant 3bit", abbr)
+        self.assertIn("--ctx-size 65536", abbr)
+        self.assertNotIn("--prompt-file", abbr)
+        self.assertNotIn("--system-file", abbr)
+        self.assertNotIn("--output-dir", abbr)
+        self.assertNotIn("/home/antigravity", abbr)
+
+        # Full command preserved in debug/session log
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "cache" / "exec_debug.log"
+            full_cmd = "MODAL_GPU=L4 " + " ".join(argv)
+            written = record_exec_debug_log(full_cmd, log_path=log_file)
+            self.assertEqual(written, log_file)
+            self.assertTrue(log_file.is_file())
+            self.assertIn("--prompt-file", log_file.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(log_file.parent.stat().st_mode), 0o700)
+
+        # 2. // LLM ACTIONS rename, keycap styling, .patch + check spacing, [t] vs [O] clarity
+        act_idle = build_llm_actions_tokens(has_verified_patch=False, session_bloat_tokens=0)
+        act_idle_txt = "".join(t for _, t in act_idle)
+        self.assertIn("// LLM ACTIONS", act_idle_txt)
+        self.assertNotIn("// PRESET USAGE", act_idle_txt)
+        self.assertIn("[t] transcript (TUI)", act_idle_txt)
+        self.assertIn("[O] open .md (nvim)", act_idle_txt)
+        self.assertIn("[a] apply .patch + check", act_idle_txt)
+        self.assertIn(("class:keycap", "[a]"), act_idle)
+
+        act_hot = build_llm_actions_tokens(has_verified_patch=True, session_bloat_tokens=15000)
+        self.assertIn(("class:param.hint.active", "[a]"), act_hot)
+        self.assertIn("+15.0K prior sess tok", "".join(t for _, t in act_hot))
+
+        # 3. Unified '│' / '·' footer separators, 'r send' casing, explicit [t] vs [O] in footers
+        wb_txt = "".join(t for _, t in build_workbench_footer_tokens("llm", True))
+        self.assertIn(" │ ", wb_txt)
+        self.assertIn(" · ", wb_txt)
+        self.assertIn("t transcript (TUI)", wb_txt)
+        self.assertIn("O open .md (nvim)", wb_txt)
+        self.assertIn("r run", wb_txt)
+
+        con_txt = "".join(t for _, t in build_console_footer_tokens("llm"))
+        self.assertIn(" │ ", con_txt)
+        self.assertIn(" · ", con_txt)
+        self.assertIn("r send", con_txt)
+        self.assertIn("t transcript (TUI)", con_txt)
+        self.assertIn("O open .md (nvim)", con_txt)
+
+        # 4. Tag casing normalization ([WORKER] vs [CHAT])
+        self.assertEqual(normalize_console_tag("[worker] llama-server ready.", is_assistant=False), "[WORKER] llama-server ready.")
+        self.assertEqual(normalize_console_tag("[CHAT] Turn saved.", is_assistant=False), "[CHAT] Turn saved.")
+        self.assertEqual(normalize_console_tag("[worker] literal in model output", is_assistant=True), "[worker] literal in model output")
+
+        # 5. Tail-locked scrollbar hides 'v' arrow at bottom
+        self.assertEqual(scrollbar_arrow_visibility(scroll_offset=0, visible_height=20, total_lines=10), (False, False))
+        self.assertEqual(scrollbar_arrow_visibility(scroll_offset=0, visible_height=20, total_lines=50), (False, True))
+        self.assertEqual(scrollbar_arrow_visibility(scroll_offset=10, visible_height=20, total_lines=50), (True, True))
+        self.assertEqual(scrollbar_arrow_visibility(scroll_offset=30, visible_height=20, total_lines=50), (True, False))
+        self.assertEqual(scrollbar_arrow_visibility(scroll_offset=35, visible_height=20, total_lines=50), (True, False))
+
+
+class TestPrePushHardeningChecks(unittest.TestCase):
+    """Pre-push guarantees: zero \\x1e leakage, v0.4.3-v0.4.6 parity, and c/C/edit keybind isolation."""
+
+    def test_zero_assistant_stream_prefix_leakage_across_all_persisted_and_yanked_outputs(self) -> None:
+        modal_stub = _make_mock_modal_module()
+        q4 = _load_modal_script("modal_qwen4_leak_check", "tabs/llm/modal_qwen4.py", modal_stub)
+        # Build a drifted diff inside the streamed model response so verify_and_save_patch writes BOTH .patch and .raw.patch
+        drifted_reply = (
+            "Here is the fix:\n"
+            "> quoted context line\n"
+            "```diff\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " line_10 = 10\n"
+            "-line_11 = 11\n"
+            "+line_11 = 110\n"
+            " line_12 = 12\n"
+            "```\n"
+        )
+
+        class _FakeCall:
+            def get(self, timeout: float | None = None) -> tuple[str, float]:
+                _ = timeout
+                return ("0.4s | 42 tok | est ~$0.0001 total (~$0.0001 GPU; $0.74/hr GPU, $1.18/hr container)", 0.0001)
+
+        class _FakeStreamChat:
+            def spawn(
+                self,
+                messages: list[dict[str, str]],
+                *,
+                stream_q: Any,
+                temperature: float,
+                max_tokens: int,
+                reasoning: str,
+            ) -> _FakeCall:
+                _ = (messages, temperature, max_tokens, reasoning)
+                for line in drifted_reply.splitlines(keepends=True):
+                    stream_q.put(("tok", line, 0.0))
+                stream_q.put(("__DONE__", "0.4s | 42 tok | est ~$0.0001 total (~$0.0001 GPU; $0.74/hr GPU, $1.18/hr container)", 0.0001))
+                return _FakeCall()
+
+        class _FakeWorker:
+            def __init__(self, **_kwargs: Any) -> None:
+                self.stream_chat = _FakeStreamChat()
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            repo_dir.mkdir()
+            target_py = repo_dir / "app.py"
+            target_py.write_text(
+                "\n".join(f"line_{i} = {i}" for i in range(1, 20)) + "\n",
+                encoding="utf-8",
+            )
+            out_dir = Path(td) / "outputs"
+            sess_file = Path(td) / "sessions" / "session_001.json"
+            debug_log = Path(td) / "cache" / "exec_debug.log"
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.object(q4, "Qwen4Worker", _FakeWorker),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                q4.main(
+                    prompt="fix line 11 in app.py",
+                    output_dir=str(out_dir),
+                    session_file=str(sess_file),
+                )
+
+            streamed_stdout = stdout_buf.getvalue()
+            # Stdout transport carries \x1e prefix for runner classification...
+            self.assertIn(f"{ASSISTANT_STREAM_PREFIX}> ", streamed_stdout)
+
+            # 1. Saved .md output must contain ZERO \x1e bytes
+            md_files = list(out_dir.glob("*.md"))
+            self.assertEqual(len(md_files), 1)
+            md_bytes = md_files[0].read_bytes()
+            self.assertNotIn(b"\x1e", md_bytes)
+
+            # 2. session_*.json must contain ZERO \x1e bytes
+            self.assertTrue(sess_file.is_file())
+            self.assertNotIn(b"\x1e", sess_file.read_bytes())
+
+            # 3. .patch AND .raw.patch (via auto-reanchor) must contain ZERO \x1e bytes
+            pcheck = verify_and_save_patch(md_files[0], repo_root=repo_dir)
+            self.assertTrue(pcheck.ok, pcheck.detail)
+            self.assertIsNotNone(pcheck.patch_path)
+            assert pcheck.patch_path is not None
+            raw_patch_path = md_files[0].with_suffix(".raw.patch")
+            self.assertTrue(pcheck.patch_path.is_file())
+            self.assertTrue(raw_patch_path.is_file())
+            self.assertNotIn(b"\x1e", pcheck.patch_path.read_bytes())
+            self.assertNotIn(b"\x1e", raw_patch_path.read_bytes())
+
+            # 4. exec_debug.log must contain ZERO \x1e bytes (even if passed stray RS byte)
+            record_exec_debug_log(f"MODAL_GPU=L4 modal run modal_qwen4.py {ASSISTANT_STREAM_PREFIX}", log_path=debug_log)
+            self.assertTrue(debug_log.is_file())
+            self.assertNotIn(b"\x1e", debug_log.read_bytes())
+
+            # 5. Stream parsing + clipboard yank (both line-wise and char-wise) must contain ZERO \x1e bytes
+            logical: list[tuple[str, bool | None]] = []
+            for raw_ln in streamed_stdout.splitlines():
+                ev = parse_stream_line(raw_ln)
+                self.assertNotIn(ASSISTANT_STREAM_PREFIX, ev.text)
+                logical.append((ev.text, ev.is_assistant))
+            # Also include a synthetic raw \x1e line to confirm defense-in-depth stripping in yank helpers
+            logical.append((f"{ASSISTANT_STREAM_PREFIX}> defensive check line", True))
+
+            disp_meta: list[tuple[int, bool | None, bool]] = []
+            disp_rows: list[str] = []
+            for lidx, (ln_text, role) in enumerate(logical):
+                for seg, is_cont in wrap_console_line(ln_text, 40, is_assistant=role):
+                    disp_rows.append(seg)
+                    disp_meta.append((lidx, role, is_cont))
+            disp_to_log = [m[0] for m in disp_meta]
+
+            yanked_lines = extract_logical_yank_text(
+                logical,
+                disp_to_log,
+                start_row=0,
+                end_row=len(disp_rows) - 1,
+                strip_assistant_prefix=True,
+            )
+            self.assertNotIn(ASSISTANT_STREAM_PREFIX, yanked_lines)
+            self.assertIn("> quoted context line", yanked_lines)
+
+            unwrapped_sel = unwrap_selected_display_text(
+                "\n".join(disp_rows) + f"\n{ASSISTANT_STREAM_PREFIX}> tail",
+                disp_meta,
+                start_row=0,
+            )
+            self.assertNotIn(ASSISTANT_STREAM_PREFIX, unwrapped_sel)
+
+    def test_v043_to_v046_feature_parity_and_c_keybind_isolation(self) -> None:
+        # 1. Confirm v0.4.3-v0.4.6 symbols are intact in core.llm_workbench and wired in tui/app.py
+        wb_src = (ROOT / "core" / "llm_workbench.py").read_text(encoding="utf-8")
+        app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
+        for sym in (
+            "reanchor_unified_diff",
+            "find_latest_session",
+            "render_session_transcript",
+            "parse_context_overflow",
+        ):
+            self.assertIn(f"def {sym}(", wb_src)
+        self.assertIn("reanchor_unified_diff(", wb_src)
+        for sym in ("find_latest_session", "render_session_transcript", "parse_context_overflow"):
+            self.assertIn(f"{sym}(", app_src)
+        self.assertIn("verify_and_save_patch", app_src)
+
+        # 2. AST-verify 'c' vs 'C' keybind isolation and non-collision with inline editing
+        tree = ast.parse(app_src)
+        c_bindings: list[tuple[str, str, str]] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "add"
+                    and dec.args
+                    and isinstance(dec.args[0], ast.Constant)
+                    and dec.args[0].value in ("c", "C")
+                ):
+                    filt = ""
+                    for kw in dec.keywords:
+                        if kw.arg == "filter":
+                            filt = ast.unparse(kw.value)
+                    c_bindings.append((str(dec.args[0].value), node.name, filt))
+
+        self.assertEqual(
+            sorted(c_bindings),
+            [
+                ("C", "_continue_llm_output", "not_editing"),
+                ("c", "_clear_or_cancel_console", "not_editing"),
+            ],
+        )
+
+
+class TestPatchTargetResolutionAndSessionContext(unittest.TestCase):
+    def test_single_attached_file_alias_drifted_hunks_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            target = td_path / "m3u8.user.js"
+            filler = [f"// filler line {i}" for i in range(1, 2201)]
+            file_lines = [
+                "// ==UserScript==",
+                "// @name         4ndr0tools - m3u8++",
+                "// @grant        GM_download",
+                "// @run-at       document-start",
+                "// ==/UserScript==",
+                *filler,
+                "const barBtn = bar.querySelector('.number-indicator');",
+                "function initWidget() {",
+                "    rootDiv.style.display = 'none';",
+                "}",
+            ]
+            target.write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+
+            # LLM hallucinates filename from @name, drifts line numbers by ~2100 lines, and miscounts hunks
+            md = td_path / "reply.md"
+            md.write_text(
+                "```diff\n"
+                "--- a/4ndr0tools - m3u8++.user.js\n"
+                "+++ b/4ndr0tools - m3u8++.user.js\n"
+                "@@ -2,3 +2,5 @@\n"
+                " // @grant        GM_download\n"
+                "+// @grant        GM_registerMenuCommand\n"
+                " // @run-at       document-start\n"
+                "@@ -109,3 +110,9 @@\n"
+                " const barBtn = bar.querySelector('.number-indicator');\n"
+                "+rootDiv.style.right = '10px';\n"
+                "+rootDiv.style.bottom = '10px';\n"
+                " function initWidget() {\n"
+                "```\n",
+                encoding="utf-8",
+            )
+
+            res = verify_and_save_patch(md, repo_root=None, context_files=[target])
+            self.assertTrue(res.ok, res.detail)
+            self.assertIn("auto-reanchored 2 hunk(s)", res.detail)
+            self.assertIsNotNone(res.patch_path)
+            assert res.patch_path is not None
+            patch_txt = res.patch_path.read_text(encoding="utf-8")
+            self.assertIn("--- a/m3u8.user.js", patch_txt)
+            self.assertIn("+++ b/m3u8.user.js", patch_txt)
+            self.assertTrue(md.with_suffix(".raw.patch").is_file())
+
+            ok, msg = apply_verified_patch(res)
+            self.assertTrue(ok, msg)
+            updated = target.read_text(encoding="utf-8")
+            self.assertIn("GM_registerMenuCommand", updated)
+            self.assertIn("rootDiv.style.right = '10px';", updated)
+
+    def test_subdirectory_attached_file_and_ambiguous_basename_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src").mkdir()
+            (repo / "dist").mkdir()
+            src_file = repo / "src" / "tool.user.js"
+            dist_file = repo / "dist" / "tool.user.js"
+            body = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
+            src_file.write_text(body, encoding="utf-8")
+            dist_file.write_text(body, encoding="utf-8")
+
+            # LLM drops src/ prefix in diff header
+            raw_diff = (
+                "--- a/tool.user.js\n"
+                "+++ b/tool.user.js\n"
+                "@@ -1,3 +1,3 @@\n"
+                " const a = 1;\n"
+                "-const b = 2;\n"
+                "+const b = 42;\n"
+                " const c = 3;\n"
+            )
+
+            # Without context_files, ambiguous src/ vs dist/ MUST fail closed
+            re_none, _, note = reanchor_unified_diff(raw_diff, repo)
+            self.assertIsNone(re_none)
+            self.assertIn("not found", note)
+
+            # With context_files specifying src/tool.user.js, resolves deterministically
+            re_ok, hunks, _ = reanchor_unified_diff(raw_diff, repo, context_files=[src_file])
+            self.assertIsNotNone(re_ok)
+            assert re_ok is not None
+            self.assertEqual(hunks, 1)
+            self.assertIn("--- a/src/tool.user.js", re_ok)
+            self.assertIn("+++ b/src/tool.user.js", re_ok)
+
+            # Unique nested file resolves even without context_files
+            unique_file = repo / "src" / "unique_mod.js"
+            unique_file.write_text(body, encoding="utf-8")
+            resolved_p, resolved_rel = _resolve_diff_target("unique_mod.js", repo)
+            self.assertEqual(resolved_p, unique_file.resolve())
+            self.assertEqual(resolved_rel, "src/unique_mod.js")
+
+            # Traversal still blocked even when context_files is provided
+            bad_p, _ = _resolve_diff_target("../tool.user.js", repo, context_files=[src_file], single_file_diff=True)
+            self.assertIsNone(bad_p)
+
+    def test_tui_session_context_and_presets_verbatim_path_rules(self) -> None:
+        app_src = (ROOT / "tui" / "app.py").read_text(encoding="utf-8")
+        self.assertIn("session_context_files", app_src)
+        self.assertIn("session_repo_root", app_src)
+        self.assertIn("context_files=dispatched_ctx_paths", app_src)
+
+        presets = load_presets(ROOT / "tabs" / "llm" / "presets.toml")
+        for pid in ("audit-diff", "refactor-diff"):
+            self.assertIn(pid, presets)
+            sys_prompt = presets[pid].system_prompt
+            self.assertIn("=== FILE: <path> ===", sys_prompt)
+            self.assertIn("@name", sys_prompt)
+
+
+class TestUpscaleMultiSelectBatch(unittest.TestCase):
+    def test_upscale_input_path_multi_select_manifest_and_validation(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+        kd = by_id["upscale"].entries[0]
+        kd_params = {p.name: p for p in kd.params}
+        self.assertEqual(kd_params["input_path"].kind, "files")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            img1 = d / "shot one.png"
+            img2 = d / "shot_two.jpg"
+            sub = d / "nested"
+            sub.mkdir()
+            img3 = sub / "shot_three.webp"
+            for p in (img1, img2, img3):
+                p.write_bytes(b"fake")
+
+            raw_multi = f'"{img1}", {img2}, {sub}'
+            st = initial_state_for_entry(kd)
+            st["input_path"] = raw_multi
+
+            # Validation passes when all paths exist, fails closed when any path is missing
+            ok, msg = validate_entry_dispatch_inputs(kd, st, {})
+            self.assertTrue(ok, msg)
+
+            st_bad = dict(st, input_path=f"{img1}, {d / 'missing.png'}")
+            ok_bad, msg_bad = validate_entry_dispatch_inputs(kd, st_bad, {})
+            self.assertFalse(ok_bad)
+            self.assertIn("missing.png", msg_bad)
+
+            # Preview mode emits --manifest <3 files>
+            cmd_preview, _ = build_command(kd, st, materialize_files=False)
+            self.assertIn("--manifest", cmd_preview)
+            self.assertNotIn("--input-path", cmd_preview)
+            self.assertEqual(cmd_preview[cmd_preview.index("--manifest") + 1], "<3 files>")
+
+            # Materialized mode writes newline-delimited manifest transport file
+            cmd_real, _ = build_command(kd, st, materialize_files=True)
+            self.assertIn("--manifest", cmd_real)
+            manifest_path = Path(cmd_real[cmd_real.index("--manifest") + 1])
+            self.assertTrue(manifest_path.is_file())
+            lines = manifest_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [str(img1), str(img2), str(sub)])
+
+            # Single file still emits --input-path
+            st_single = dict(st, input_path=str(img1))
+            cmd_single, _ = build_command(kd, st_single, materialize_files=False)
+            self.assertIn("--input-path", cmd_single)
+            self.assertNotIn("--manifest", cmd_single)
+            self.assertEqual(cmd_single[cmd_single.index("--input-path") + 1], str(img1))
 
 
 if __name__ == "__main__":

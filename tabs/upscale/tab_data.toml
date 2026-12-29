@@ -18,15 +18,15 @@ kind = "choice"
 env_var = "MODAL_GPU"
 default = "L4"
 choices = ["L4", "A10G", "L40S", "A100-40GB"]
-help = "L4 ($0.80/hr) is cheapest-first default for 2x/4x SR."
+help = "L4 ($0.74/hr) is cheapest-first default for 2x/4x SR."
 
 [[entries.params]]
 name = "input_path"
-label = "Input File/Dir"
-kind = "path"
+label = "Input Files/Dir"
+kind = "files"
 flag = "--input-path"
 default = ""
-help = "Single image or folder to upscale."
+help = "1+ images (Tab=multi-select in fzf) or a folder to upscale."
 
 [[entries.params]]
 name = "output_dir"
