@@ -22,11 +22,19 @@ help = "L40S ($1.99/hr, 48GB) recommended for 2K edits (requires >=40GB VRAM for
 
 [[entries.params]]
 name = "input_path"
-label = "Input File/Dir"
-kind = "path"
+label = "Input Images/Dir"
+kind = "files"
 flag = "--input-path"
 default = ""
-help = "Single image or directory of images to edit."
+help = "1+ images (Tab=multi-select in fzf; #1=base, #2+=ref) or a folder."
+
+[[entries.params]]
+name = "ref_images"
+label = "Ref Images (2+)"
+kind = "files"
+flag = "--ref-image"
+default = ""
+help = "Optional extra reference image(s) (#2, #3, ...) from any folder, appended after Input."
 
 [[entries.params]]
 name = "output_dir"

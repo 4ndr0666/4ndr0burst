@@ -445,12 +445,13 @@ def build_command(
             if sval != "":
                 paths = parse_context_paths(sval)
                 if len(paths) > 1:
+                    manifest_flag = "--manifest" if p.name == "input_path" else f"{p.flag}-manifest"
                     if materialize_files:
                         manifest_text = "\n".join(str(x) for x in paths) + "\n"
-                        tf = write_transport_file(manifest_text, tag=f"{entry.entry_id}_manifest")
-                        cmd.extend(["--manifest", str(tf)])
+                        tf = write_transport_file(manifest_text, tag=f"{entry.entry_id}_{p.name}_manifest")
+                        cmd.extend([manifest_flag, str(tf)])
                     else:
-                        cmd.extend(["--manifest", f"<{len(paths)} files>"])
+                        cmd.extend([manifest_flag, f"<{len(paths)} files>"])
                 elif len(paths) == 1:
                     cmd.extend([p.flag, str(paths[0])])
         elif p.kind == "path":

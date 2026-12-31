@@ -413,10 +413,51 @@ def _collect_inputs(input_path: str, pattern: str, recursive: bool) -> list[Path
     return [p for p in candidates if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
 
 
+def _expand_manifest_paths(
+    manifest_path: Path,
+    *,
+    pattern: str = "",
+    recursive: bool = False,
+    flag_name: str = "--manifest",
+) -> list[Path]:
+    if not manifest_path.is_file():
+        print(f"Error: {flag_name} not found: {manifest_path}", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    raw_entries = [
+        Path(line.strip()).expanduser()
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    missing = [p for p in raw_entries if not p.exists()]
+    if missing:
+        print(
+            f"Error: {flag_name} contains missing path(s): {', '.join(str(m) for m in missing[:3])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(2)
+    expanded: list[Path] = []
+    seen: set[Path] = set()
+    for entry in raw_entries:
+        try:
+            collected = _collect_inputs(str(entry), pattern=pattern, recursive=recursive)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
+        for f in collected:
+            key = f.resolve()
+            if key not in seen:
+                seen.add(key)
+                expanded.append(f)
+    return expanded
+
+
 @app.local_entrypoint()
 def main(
     input_path: str = "",
     manifest: str = "",
+    ref_image: str = "",
+    ref_image_manifest: str = "",
     output_dir: str = DEFAULT_OUT_DIR,
     prompt: str = DEFAULT_PROMPT,
     steps: int = DEFAULT_STEPS,
@@ -426,7 +467,7 @@ def main(
     pattern: str = "",
     recursive: bool = False,
 ) -> None:
-    """Edit one image, a folder, or a manifest on a warm Modal GPU in 2K high_detail mode."""
+    """Edit one image, a folder, a manifest, or multi-reference inputs on a warm Modal GPU in 2K high_detail mode."""
     if style not in VALID_STYLES:
         print(f"Invalid --style '{style}'. Choose from: {', '.join(VALID_STYLES)}", file=sys.stderr, flush=True)
         raise SystemExit(2)
@@ -439,24 +480,12 @@ def main(
     effective_prompt = prompt if prompt.strip() else DEFAULT_PROMPT
 
     if manifest:
-        mpath = Path(manifest).expanduser()
-        if not mpath.is_file():
-            print(f"Error: --manifest not found: {mpath}", file=sys.stderr, flush=True)
-            raise SystemExit(2)
-        raw_entries = [
-            Path(line.strip()).expanduser()
-            for line in mpath.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        missing = [f for f in raw_entries if not f.is_file()]
-        if missing:
-            print(f"Error: manifest contains missing file(s): {', '.join(str(m) for m in missing[:3])}", file=sys.stderr, flush=True)
-            raise SystemExit(2)
-        unsupported = [f for f in raw_entries if f.suffix.lower() not in IMAGE_EXTS]
-        if unsupported:
-            print(f"Error: manifest contains unsupported image file(s): {', '.join(str(u) for u in unsupported[:3])}", file=sys.stderr, flush=True)
-            raise SystemExit(2)
-        files = raw_entries
+        files = _expand_manifest_paths(
+            Path(manifest).expanduser(),
+            pattern=pattern,
+            recursive=recursive,
+            flag_name="--manifest",
+        )
         src_root = None
     elif input_path:
         try:
@@ -473,26 +502,50 @@ def main(
         print("No supported image files found.", file=sys.stderr, flush=True)
         raise SystemExit(2)
 
+    ref_files: list[Path] = []
+    if ref_image_manifest:
+        ref_files = _expand_manifest_paths(
+            Path(ref_image_manifest).expanduser(),
+            pattern="",
+            recursive=False,
+            flag_name="--ref-image-manifest",
+        )
+    elif ref_image:
+        try:
+            ref_files = _collect_inputs(ref_image, pattern="", recursive=False)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2) from exc
+
     out_root = Path(output_dir).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
 
     worker = FireRedEditWorker()
-    file_label = f"{len(files)} file" if len(files) == 1 else f"{len(files)} files"
+    total_inputs = len(files) + len(ref_files) if combine else len(files)
+    file_label = f"{total_inputs} file" if total_inputs == 1 else f"{total_inputs} files"
+    if combine:
+        mode_desc = "multi-ref combined"
+    elif ref_files:
+        mode_desc = f"per-image + {len(ref_files)} ref"
+    else:
+        mode_desc = "per-image"
     print(
-        f"Job: {file_label} ({'multi-ref combined' if combine else 'per-image'})"
+        f"Job: {file_label} ({mode_desc})"
         f" | mode={DEFAULT_MODE} | steps={steps} | style={style} | seed={'random' if seed < 0 else seed}"
         f" | out={out_root.resolve()}",
         flush=True,
     )
 
     if combine:
-        stem = f"{files[0].stem}_ref{len(files)}"
+        all_refs = [*files, *ref_files]
+        stem = f"{all_refs[0].stem}_ref{len(all_refs)}" if len(all_refs) > 1 else all_refs[0].stem
         out_path = _next_output_path(out_root, stem, steps, style)
-        ref_label = f"{len(files)} reference image" if len(files) == 1 else f"{len(files)} reference images"
-        print(f"[1/1] Editing {ref_label} -> {out_path.name} ...", flush=True)
+        ref_label = f"{len(all_refs)} reference image" if len(all_refs) == 1 else f"{len(all_refs)} reference images"
+        ordered_names = ", ".join(f"[#{i}] {p.name}" for i, p in enumerate(all_refs, start=1))
+        print(f"[1/1] Editing {ref_label} ({ordered_names}) -> {out_path.name} ...", flush=True)
         try:
             out_bytes, summary, est_usd = worker.edit_bytes.remote(
-                [p.read_bytes() for p in files],
+                [p.read_bytes() for p in all_refs],
                 prompt=effective_prompt,
                 steps=steps,
                 seed=seed,
@@ -509,6 +562,7 @@ def main(
             raise SystemExit(1) from exc
         return
 
+    ref_bytes = [p.read_bytes() for p in ref_files]
     total = len(files)
     done = 0
     failed = 0
@@ -516,13 +570,20 @@ def main(
     for idx, img_path in enumerate(files, start=1):
         rel = img_path.relative_to(src_root) if (src_root is not None and src_root.is_dir()) else Path(img_path.name)
         target_dir = out_root / rel.parent
-        out_path = _next_output_path(target_dir, img_path.stem, steps, style)
+        out_stem = f"{img_path.stem}_ref{1 + len(ref_files)}" if ref_files else img_path.stem
+        out_path = _next_output_path(target_dir, out_stem, steps, style)
         display_rel = str(rel.parent / out_path.name) if str(rel.parent) not in ("", ".") else out_path.name
 
-        print(f"[{idx}/{total}] Editing {img_path.name} -> {display_rel} ...", flush=True)
+        if ref_files:
+            ordered_names = ", ".join(
+                f"[#{i}] {p.name}" for i, p in enumerate([img_path, *ref_files], start=1)
+            )
+            print(f"[{idx}/{total}] Editing ({ordered_names}) -> {display_rel} ...", flush=True)
+        else:
+            print(f"[{idx}/{total}] Editing {img_path.name} -> {display_rel} ...", flush=True)
         try:
             out_bytes, summary, est_usd = worker.edit_bytes.remote(
-                [img_path.read_bytes()],
+                [img_path.read_bytes(), *ref_bytes],
                 prompt=effective_prompt,
                 steps=steps,
                 seed=seed,

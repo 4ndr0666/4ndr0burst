@@ -2770,5 +2770,110 @@ class TestUpscaleMultiSelectBatch(unittest.TestCase):
             self.assertEqual(cmd_single[cmd_single.index("--input-path") + 1], str(img1))
 
 
+
+class TestImageEditMultiInput(unittest.TestCase):
+    def test_image_edit_multi_input_catalog_validation_and_commands(self) -> None:
+        tabs = load_catalog(ROOT / "tabs")
+        by_id = {t.tab_id: t for t in tabs}
+        fr = by_id["image-edit"].entries[0]
+        fr_params = {p.name: p for p in fr.params}
+        self.assertEqual(fr_params["input_path"].kind, "files")
+        self.assertEqual(fr_params["ref_images"].kind, "files")
+        self.assertEqual(fr_params["ref_images"].flag, "--ref-image")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            base_img = d / "person base.png"
+            ref2 = d / "outfit_ref2.png"
+            ref3 = d / "style_ref3.jpg"
+            for p in (base_img, ref2, ref3):
+                p.write_bytes(b"fake")
+
+            # 1. Multi-select input_path -> --manifest (ordered)
+            st = initial_state_for_entry(fr)
+            st["input_path"] = f'"{base_img}", {ref2}'
+            st["combine"] = True
+            ok, msg = validate_entry_dispatch_inputs(fr, st, {})
+            self.assertTrue(ok, msg)
+
+            cmd_prev, _ = build_command(fr, st, materialize_files=False)
+            self.assertIn("--manifest", cmd_prev)
+            self.assertEqual(cmd_prev[cmd_prev.index("--manifest") + 1], "<2 files>")
+            self.assertIn("--combine", cmd_prev)
+
+            cmd_mat, _ = build_command(fr, st, materialize_files=True)
+            mpath = Path(cmd_mat[cmd_mat.index("--manifest") + 1])
+            self.assertEqual(mpath.read_text(encoding="utf-8").splitlines(), [str(base_img), str(ref2)])
+
+            # 2. Single input_path + single ref_images -> --input-path + --ref-image
+            st_ref1 = initial_state_for_entry(fr)
+            st_ref1["input_path"] = str(base_img)
+            st_ref1["ref_images"] = str(ref2)
+            ok1, msg1 = validate_entry_dispatch_inputs(fr, st_ref1, {})
+            self.assertTrue(ok1, msg1)
+            cmd_ref1, _ = build_command(fr, st_ref1, materialize_files=False)
+            self.assertEqual(cmd_ref1[cmd_ref1.index("--input-path") + 1], str(base_img))
+            self.assertEqual(cmd_ref1[cmd_ref1.index("--ref-image") + 1], str(ref2))
+
+            # 3. Single input_path + 2 ref_images -> --input-path + --ref-image-manifest
+            st_ref2 = initial_state_for_entry(fr)
+            st_ref2["input_path"] = str(base_img)
+            st_ref2["ref_images"] = f"{ref2}, {ref3}"
+            cmd_ref2_prev, _ = build_command(fr, st_ref2, materialize_files=False)
+            self.assertEqual(cmd_ref2_prev[cmd_ref2_prev.index("--ref-image-manifest") + 1], "<2 files>")
+            cmd_ref2_mat, _ = build_command(fr, st_ref2, materialize_files=True)
+            rmpath = Path(cmd_ref2_mat[cmd_ref2_mat.index("--ref-image-manifest") + 1])
+            self.assertEqual(rmpath.read_text(encoding="utf-8").splitlines(), [str(ref2), str(ref3)])
+
+            # 4. Missing ref_images fails closed
+            st_bad_ref = dict(st_ref1, ref_images=str(d / "missing_ref.png"))
+            ok_bad, msg_bad = validate_entry_dispatch_inputs(fr, st_bad_ref, {})
+            self.assertFalse(ok_bad)
+            self.assertIn("missing_ref.png", msg_bad)
+
+    def test_firered_worker_multi_input_order_and_ref_composition(self) -> None:
+        modal_stub = _make_mock_modal_module()
+        fr = _load_modal_script("test_modal_firered_multi", "tabs/image-edit/modal_firered_edit.py", modal_stub)
+
+        captured_calls: list[list[bytes]] = []
+
+        class _FakeRemote:
+            def remote(self, images_bytes, **_kwargs):
+                captured_calls.append(list(images_bytes))
+                return b"PNG_OUT", "1024x1024 -> 2048x2048 | ok", 0.002
+
+        class _FakeWorker:
+            edit_bytes = _FakeRemote()
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            out_dir = d / "out"
+            img1 = d / "img1.png"
+            img2 = d / "img2.png"
+            img3 = d / "img3.png"
+            img1.write_bytes(b"IMG_1")
+            img2.write_bytes(b"IMG_2")
+            img3.write_bytes(b"IMG_3")
+
+            with mock.patch.object(fr, "FireRedEditWorker", return_value=_FakeWorker()):
+                # Case A: --manifest (2 files) + --combine
+                m1 = d / "m1.txt"
+                m1.write_text(f"{img1}\n{img2}\n", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    fr.main(manifest=str(m1), output_dir=str(out_dir), combine=True)
+                self.assertEqual(captured_calls[-1], [b"IMG_1", b"IMG_2"])
+
+                # Case B: --input-path img1 + --ref-image img2 (combine=False still passes both!)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    fr.main(input_path=str(img1), ref_image=str(img2), output_dir=str(out_dir), combine=False)
+                self.assertEqual(captured_calls[-1], [b"IMG_1", b"IMG_2"])
+
+                # Case C: --input-path img1 + --ref-image-manifest (img2, img3)
+                rm = d / "rm.txt"
+                rm.write_text(f"{img2}\n{img3}\n", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    fr.main(input_path=str(img1), ref_image_manifest=str(rm), output_dir=str(out_dir), combine=False)
+                self.assertEqual(captured_calls[-1], [b"IMG_1", b"IMG_2", b"IMG_3"])
+
 if __name__ == "__main__":
     unittest.main()

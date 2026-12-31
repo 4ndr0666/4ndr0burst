@@ -754,7 +754,11 @@ def build_active_state_tokens(
         else:
             single_p = inp_paths[0] if inp_paths else Path(inp_raw)
             inp_name = truncate_with_ellipsis(single_p.name or inp_raw, 18)
-        out.extend([("class:param.key", " input "), ("class:param.val", f"{inp_name}\n")])
+        ref_raw = str(state.get("ref_images", "") or "").strip()
+        ref_paths = parse_context_paths(ref_raw) if ref_raw else []
+        ref_suffix = f" +{len(ref_paths)} ref" if ref_paths else ""
+        comb_suffix = " · combine" if state.get("combine") else ""
+        out.extend([("class:param.key", " input "), ("class:param.val", f"{inp_name}{ref_suffix}{comb_suffix}\n")])
     if "scale" in state:
         out.extend([
             ("class:param.key", " scale "), ("class:param.val", f"{state['scale']}x"),
@@ -1072,6 +1076,16 @@ def validate_entry_dispatch_inputs(
             p = Path(raw).expanduser()
             if not p.exists():
                 return False, f"[WARN] Input File/Dir not found: {p}"
+    ref_param = next((p for p in entry.params if p.name == "ref_images"), None)
+    if ref_param is not None:
+        ref_raw = str(state.get("ref_images", "") or "").strip()
+        if ref_raw:
+            ref_paths = parse_context_paths(ref_raw)
+            missing_refs = [str(p) for p in ref_paths if not p.exists()]
+            if missing_refs:
+                preview = ", ".join(Path(m).name for m in missing_refs[:3])
+                suffix = f" (+{len(missing_refs) - 3} more)" if len(missing_refs) > 3 else ""
+                return False, f"[WARN] {ref_param.label} not found: {preview}{suffix}"
     return True, ""
 
 
@@ -1872,10 +1886,14 @@ def run_tui(tabs: list[TabSpec]) -> int:
             s = str(val or "").strip()
             if not s:
                 return "<none — press Space/Enter for fzf>"
-            items = [x.strip() for x in s.split(",") if x.strip()]
-            if len(items) == 1:
-                return items[0]
-            return f"{len(items)} files ({Path(items[0]).name}, …)"
+            parsed = parse_context_paths(s)
+            if len(parsed) == 1:
+                return str(parsed[0])
+            if len(parsed) == 2:
+                return f"2 files ({parsed[0].name}, {parsed[1].name})"
+            if len(parsed) > 2:
+                return f"{len(parsed)} files ({parsed[0].name}, {parsed[1].name}, …)"
+            return s
         s = str(val)
         return s if s else "<unset>"
 
@@ -2507,6 +2525,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
                         _sync_session_selection(selected)
                     if param.name == "context_files":
                         _sync_verify_cmd_for_context_files(st, selected)
+                    if current_entry().tab_id == "image-edit" and param.name == "input_path":
+                        picked_paths = parse_context_paths(selected)
+                        if len(picked_paths) > 1 and not st.get("combine", False):
+                            st["combine"] = True
+                            append_console(
+                                f"[AUTO] {len(picked_paths)} input images selected -> Combine Inputs ON (#1=base, #2+=ref). Toggle off for per-image batch."
+                            )
             finally:
                 editing_param = None
 
@@ -2577,6 +2602,13 @@ def run_tui(tabs: list[TabSpec]) -> int:
                     _sync_session_selection(raw)
                 if editing_param.name == "context_files":
                     _sync_verify_cmd_for_context_files(st, raw)
+                if current_entry().tab_id == "image-edit" and editing_param.name == "input_path":
+                    entered_paths = parse_context_paths(raw)
+                    if len(entered_paths) > 1 and not st.get("combine", False):
+                        st["combine"] = True
+                        append_console(
+                            f"[AUTO] {len(entered_paths)} input images entered -> Combine Inputs ON (#1=base, #2+=ref). Toggle off for per-image batch."
+                        )
             editing_param = None
             _invalidate_render_caches()
         _set_console_focus(event.app, False)
